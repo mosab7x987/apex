@@ -23,6 +23,10 @@ APEX is an autonomous offensive-security platform for bug bounty hunters and red
 | Optional AI planner (OpenAI-compatible) | ✅ |
 | Offline demo, zero dependencies | ✅ |
 
+## Report preview
+
+![APEX report](assets/report.png)
+
 ## Quick start
 
 ```bash
