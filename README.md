@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![APEX](assets/banner.svg)
 
 # 👑 APEX
