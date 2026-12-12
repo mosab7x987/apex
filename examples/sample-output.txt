@@ -1,0 +1,47 @@
+APEX  target=https://demo.apex.local/  score=0/100 grade=F
+tech=nginx, React  findings=23  chains=6
+[HIGH    ] headers          HSTS missing — strict-transport-security header absent
+[HIGH    ] headers          Content-Security-Policy missing — content-security-policy header absent
+[MEDIUM  ] headers          X-Content-Type-Options missing — x-content-type-options header absent
+[LOW     ] headers          Referrer-Policy missing — referrer-policy header absent
+[LOW     ] headers          Permissions-Policy missing — permissions-policy header absent
+[MEDIUM  ] headers          Clickjacking protection missing — No X-Frame-Options / frame-ancestors
+[LOW     ] headers          server banner disclosed — nginx/1.18
+[MEDIUM  ] cookies          Cookie without SameSite — session
+[MEDIUM  ] cookies          Cookie without HttpOnly — session
+[MEDIUM  ] cookies          Cookie without Secure — session
+[CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
+[CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200
+[CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200
+[HIGH    ] exposed-files    Exposed sensitive file /phpinfo.php — GET /phpinfo.php -> 200
+[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /account/email fields=['email']
+[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to']
+[HIGH    ] csrf             Sensitive action via GET — GET /account/delete
+[CRITICAL] js-secrets       Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28)
+[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/i****(len=19)
+[CRITICAL] js-secrets       Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20)
+[MEDIUM  ] open-redirect    Possible open-redirect parameter — https://demo.apex.local/login?next=https://evil.example
+[MEDIUM  ] tls              TLS certificate expiring soon — 12 days left
+[MEDIUM  ] mixed-content    Mixed content on HTTPS page — http:// resource on https page
+[CHAIN 98] Exposed secret + permissive CORS -> account takeover path
+[CHAIN 97] Environment secrets disclosure via .env
+[CHAIN 95] Exploitable CSRF (no token + no SameSite)
+[CHAIN 94] Source disclosure via exposed .git
+[CHAIN 82] Clickjacking + CSRF UI redress
+[CHAIN 78] Open redirect + weak cookie flags -> phishing/session risk
+
+Next steps:
+ - Validate chain first: Exposed secret + permissive CORS -> account takeover path (priority 98).
+ - Validate chain first: Environment secrets disclosure via .env (priority 97).
+ - Validate chain first: Exploitable CSRF (no token + no SameSite) (priority 95).
+ - Validate chain first: Source disclosure via exposed .git (priority 94).
+ - Validate chain first: Clickjacking + CSRF UI redress (priority 82).
+ - Validate chain first: Open redirect + weak cookie flags -> phishing/session risk (priority 78).
+ - Verify critical finding: CORS wildcard with credentials — ACAO:* + credentials:true
+ - Verify critical finding: Exposed sensitive file /.env — GET /.env -> 200
+ - Verify critical finding: Exposed sensitive file /.git/config — GET /.git/config -> 200
+ - Verify critical finding: State-changing form without anti-CSRF token — POST /account/email fields=['email']
+ - Verify critical finding: State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to']
+ - Verify critical finding: Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28)
+ - Verify critical finding: Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20)
+ - Verify high finding: HSTS missing — strict-transport-security header absent
