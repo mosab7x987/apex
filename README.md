@@ -135,6 +135,6 @@ Built for authorized bug bounty and pentest work. No autonomous exploitation bey
 - [ ] Plugin marketplace format
 
 ## Author
-**مصعب (Erdam7X) HEX** — independent security researcher (Android security, CSRF, prompt injection), HackerOne · Gray Swan · Genbounty.
+**Musab (Erdem Seven X Hex)** — independent security researcher (Android security, CSRF, prompt injection), HackerOne · Gray Swan · Genbounty.
 
 MIT License.
