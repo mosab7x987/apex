@@ -135,6 +135,6 @@ Built for authorized bug bounty and pentest work. No autonomous exploitation bey
 - [ ] Plugin marketplace format
 
 ## Author
-**Mosab Ammar Al Ahmed** — independent security researcher (Android security, CSRF, prompt injection), HackerOne · Gray Swan · Genbounty.
+**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher (Android security, CSRF, prompt injection), HackerOne · Gray Swan · Genbounty.
 
 MIT License.
