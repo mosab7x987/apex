@@ -7,3 +7,7 @@ dist/
 report.html
 report.json
 poc/
+# Auth profiles contain live credentials: never commit them.
+auth*.json
+*auth-profile*.json
+!examples/auth-profile.example.json

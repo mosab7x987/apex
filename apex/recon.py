@@ -1,9 +1,47 @@
-import json,re,socket,ssl,urllib.request,urllib.parse
+import fnmatch,json,re,socket,ssl,threading,time,urllib.request,urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from datetime import datetime,timezone
 from .models import TargetContext
-UA={"User-Agent":"APEX/1.3 authorized-security-audit"}
+UA={"User-Agent":"APEX/1.4 authorized-security-audit"}
+MAX_DELAY=60.0
+def validate_delay(delay):
+    delay=float(delay or 0)
+    if delay<0 or delay>MAX_DELAY: raise ValueError(f"--delay must be between 0 and {MAX_DELAY:g} seconds")
+    return delay
+class DelayGate:
+    """Polite request spacing: request *starts* are at least `delay` seconds
+    apart, shared across threads. The first request is never delayed."""
+    def __init__(self,delay=0,sleep_fn=None,clock=None):
+        self.delay=validate_delay(delay); self._sleep=sleep_fn or time.sleep
+        self._clock=clock or time.monotonic; self._lock=threading.Lock(); self._last=None
+    def wait(self):
+        if not self.delay: return
+        with self._lock:
+            now=self._clock()
+            if self._last is not None:
+                remaining=self.delay-(now-self._last)
+                if remaining>0: self._sleep(remaining); now=self._clock()
+            self._last=now
+def compile_scope(include=None,exclude=None):
+    """Validate/normalize crawl path glob patterns (fnmatch; * crosses /).
+    Patterns match the URL path only, e.g. /admin/* or */logout*."""
+    def norm(patterns,kind):
+        out=[]
+        for pat in patterns or []:
+            pat=str(pat).strip()
+            if not pat or len(pat)>200 or any(c in pat for c in "\r\n\x00"):
+                raise ValueError(f"invalid --{kind} pattern")
+            if not pat.startswith(("/","*")): pat="/"+pat
+            out.append(pat)
+        return out
+    return norm(include,"include"),norm(exclude,"exclude")
+def in_scope(url,include=None,exclude=None):
+    """Exclude wins; a non-empty include list must match. Path-only match."""
+    path=urllib.parse.urlparse(url).path or "/"
+    if any(fnmatch.fnmatchcase(path,p) for p in exclude or []): return False
+    if include and not any(fnmatch.fnmatchcase(path,p) for p in include): return False
+    return True
 # (name, pattern, body-confidence) — header matches are always "high".
 # Patterns are deliberately specific: bare words like "react" false-positive
 # on ordinary prose, so body markers require framework-shaped evidence.
@@ -59,21 +97,32 @@ def parse_resources(body):
     return p.resources
 def _origin(url):
     u=urllib.parse.urlparse(url); return (u.scheme.lower(),u.netloc.lower())
+DEFAULT_SENSITIVE={"cookie","authorization","x-api-key","api-key","x-auth-token"}
 class CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Cookie on cross-origin redirects or https-to-http downgrade."""
+    """Strip Cookie and auth-profile headers on cross-origin redirects
+    (which includes https-to-http downgrades: scheme is part of origin)."""
+    def __init__(self,sensitive=None):
+        super().__init__()
+        self.sensitive=DEFAULT_SENSITIVE|{str(s).lower() for s in sensitive or []}
     def redirect_request(self,req,fp,code,msg,headers,newurl):
         new=super().redirect_request(req,fp,code,msg,headers,newurl)
         if new is not None and _origin(req.full_url)!=_origin(newurl):
             for store in (new.headers,new.unredirected_hdrs):
-                for key in [k for k in store if k.lower()=="cookie"]:
+                for key in [k for k in store if k.lower() in self.sensitive]:
                     del store[key]
         return new
-def fetch(url,timeout=10,cookie=None,extra_headers=None):
+def fetch(url,timeout=10,cookie=None,extra_headers=None,auth=None,gate=None):
     h=dict(UA)
+    sensitive=set()
+    if auth is not None:
+        h.update(getattr(auth,"headers",{}) or {})
+        sensitive=set(getattr(auth,"header_names",lambda:set())())
+        if cookie is None: cookie=getattr(auth,"cookie",None)
     if cookie:h["Cookie"]=cookie
     if extra_headers:h.update(extra_headers)
+    if gate is not None: gate.wait()
     req=urllib.request.Request(url,headers=h)
-    opener=urllib.request.build_opener(CookieSafeRedirectHandler())
+    opener=urllib.request.build_opener(CookieSafeRedirectHandler(sensitive))
     try:
         with opener.open(req,timeout=timeout) as r:
             body=r.read(2_000_000).decode("utf-8","ignore")
@@ -105,7 +154,7 @@ def parse_sitemap(body):
     except Exception:
         pages=[m.strip() for m in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>",body or "",re.I)]
     return pages,nested
-def fetch_sitemap_urls(start_url,timeout=10,cookie=None,max_sitemaps=3):
+def fetch_sitemap_urls(start_url,timeout=10,cookie=None,max_sitemaps=3,auth=None,gate=None,include=None,exclude=None):
     """Same-origin page URLs from /sitemap.xml (one index level)."""
     base=urllib.parse.urljoin(start_url,"/")
     queue=[urllib.parse.urljoin(base,"/sitemap.xml")]; seen=set(); out=[]
@@ -113,30 +162,38 @@ def fetch_sitemap_urls(start_url,timeout=10,cookie=None,max_sitemaps=3):
         sm=queue.pop(0)
         if sm in seen or not same_origin(sm,start_url): continue
         seen.add(sm)
-        try: status,headers,body=fetch(sm,timeout,cookie)
+        try: status,headers,body=fetch(sm,timeout,cookie,auth=auth,gate=gate)
         except Exception: continue
         if status!=200 or "<" not in body[:200]: continue
         pages,nested=parse_sitemap(body)
         for u in pages:
             n=normalize_url(u,base)
-            if n and same_origin(n,start_url) and _crawlable(n) and n not in out: out.append(n)
+            if n and same_origin(n,start_url) and _crawlable(n) and in_scope(n,include,exclude) and n not in out: out.append(n)
         for u in nested:
             n=normalize_url(u,base)
             if n and same_origin(n,start_url) and n not in seen: queue.append(n)
     return out
-def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=None,fetch_fn=None):
+def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=None,fetch_fn=None,
+          auth=None,gate=None,include=None,exclude=None,stats=None,delay=0):
     """Bounded same-origin BFS crawl. External links are never followed;
-    the cookie travels only through fetch(), whose redirect handler strips
-    it on cross-origin redirects. Returns page records with parsed HTML."""
-    fetch_fn=fetch_fn or fetch
+    credentials travel only through fetch(), whose redirect handler strips
+    them on cross-origin redirects. Include/exclude path globs filter seeds
+    and discovered links (the start URL itself is always fetched: the user
+    named it explicitly). Returns page records with parsed HTML."""
+    include,exclude=compile_scope(include,exclude)
+    if gate is None and delay: gate=DelayGate(delay)
+    if fetch_fn is None:
+        def fetch_fn(u,t,c): return fetch(u,t,c,auth=auth,gate=gate)
     max_pages=max(1,min(int(max_pages),100)); max_depth=max(0,min(int(max_depth),3))
     start=normalize_url(start_url)
     if not start: return []
     queue=[(start,0)]; queued={start}
+    skipped=0
     for u in seed_urls or []:
         n=normalize_url(u,start)
         if n and same_origin(n,start) and _crawlable(n) and n not in queued:
-            queue.append((n,0)); queued.add(n)
+            if in_scope(n,include,exclude): queue.append((n,0)); queued.add(n)
+            else: skipped+=1
     pages=[]
     while queue and len(pages)<max_pages:
         url,depth=queue.pop(0)
@@ -152,7 +209,10 @@ def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=No
         for link in page["links"]:
             n=normalize_url(link,url)
             if n and same_origin(n,start) and _crawlable(n) and n not in queued:
-                queued.add(n); queue.append((n,depth+1))
+                if in_scope(n,include,exclude):
+                    queued.add(n); queue.append((n,depth+1))
+                else: skipped+=1
+    if stats is not None: stats["skipped_scope"]=skipped
     return pages
 ENDPOINT_RE=re.compile(r"""["'`](/(?:api|v\d+|graphql|auth|oauth|admin|internal|private|account|users?|rest|ws|socket)[\w\-./~%:]*)["'`]""")
 FETCH_RE=re.compile(r"""(?:fetch|axios(?:\.\w+)?|\$\.(?:get|post|ajax)|XMLHttpRequest|new\s+WebSocket)\s*\(\s*["'`]([^"'`\s]+)["'`]""")
@@ -211,8 +271,10 @@ def looks_like_exposed(path,body):
     if path.endswith(".bak"): return not is_html and ("<?php" in low or "define(" in low or "=" in text)
     return not is_html
 EXPOSED_PATHS=["/.env","/.git/config","/.git/HEAD","/backup.zip","/phpinfo.php","/server-status","/dump.sql","/.DS_Store","/config.php.bak"]
-def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=20,use_sitemap=True):
-    status,headers,body=fetch(url,timeout,cookie)
+def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=20,use_sitemap=True,
+                  auth=None,delay=0,include=None,exclude=None):
+    gate=DelayGate(delay); include,exclude=compile_scope(include,exclude)
+    status,headers,body=fetch(url,timeout,cookie,auth=auth,gate=gate)
     links,scripts,forms=parse_html(body)
     base=urllib.parse.urljoin(url,"/")
     ctx=TargetContext(url=url,status=status,headers=headers,body=body,forms=forms,
@@ -224,9 +286,11 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
     ctx.tech=[d["name"] for d in ctx.tech_details]
     ctx.pages=[{"url":url,"status":status,"depth":0}]
     ctx.crawl={"depth":max(0,min(int(crawl_depth),3)),"max_pages":max(1,min(int(max_pages),100)),
-               "visited":1,"sitemap_urls":0}
+               "visited":1,"sitemap_urls":0,"delay":gate.delay,
+               "include":include,"exclude":exclude,"skipped_scope":0,
+               "authenticated":bool(auth)}
     if crawl_depth and int(crawl_depth)>0:
-        seeds=fetch_sitemap_urls(url,timeout,cookie) if use_sitemap else []
+        seeds=fetch_sitemap_urls(url,timeout,cookie,auth=auth,gate=gate,include=include,exclude=exclude) if use_sitemap else []
         ctx.crawl["sitemap_urls"]=len(seeds)
         # Reuse the already-fetched start page instead of fetching it twice.
         first={"url":normalize_url(url) or url,"status":status,"depth":0,"headers":headers,"body":body,
@@ -234,9 +298,11 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
                "resources":[{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]}
         def fetch_once(u,t,c):
             if normalize_url(u)==normalize_url(url): return status,headers,body
-            return fetch(u,t,c)
+            return fetch(u,t,c,auth=auth,gate=gate)
+        stats={}
         pages=crawl(url,timeout,cookie,max_pages=max_pages,max_depth=crawl_depth,
-                    seed_urls=seeds,fetch_fn=fetch_once)
+                    seed_urls=seeds,fetch_fn=fetch_once,include=include,exclude=exclude,stats=stats)
+        ctx.crawl["skipped_scope"]=stats.get("skipped_scope",0)
         ctx.pages=[{"url":p["url"],"status":p["status"],"depth":p["depth"]} for p in pages]
         ctx.crawl["visited"]=len(pages)
         seen_forms={(f.get("action",""),f.get("method","get"),tuple(f.get("fields",[]))) for f in ctx.forms}
@@ -260,7 +326,7 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
     # JS bodies same-origin, bounded
     def get_js(u):
         try:
-            s,h,b=fetch(u,timeout,cookie); return u,b if s==200 else ""
+            s,h,b=fetch(u,timeout,cookie,auth=auth,gate=gate); return u,b if s==200 else ""
         except Exception: return u,""
     js=[s for s in ctx.scripts if _origin(s)==_origin(url)][:15]
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
@@ -268,7 +334,7 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
             if b: ctx.js_bodies[u]=b
     def probe(path):
         try:
-            s,h,b=fetch(urllib.parse.urljoin(base,path),timeout,cookie)
+            s,h,b=fetch(urllib.parse.urljoin(base,path),timeout,cookie,auth=auth,gate=gate)
             # HTTP 200 alone is not proof: SPA fallbacks answer 200 HTML
             # for every path. Only count content that matches the file.
             return path,(s if s==200 and looks_like_exposed(path,b) else 0)
@@ -279,7 +345,7 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
         [{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]
     ctx.endpoints=extract_endpoints(ctx.js_bodies,url)
     def get_text(path):
-        try: return fetch(urllib.parse.urljoin(base,path),timeout,cookie)
+        try: return fetch(urllib.parse.urljoin(base,path),timeout,cookie,auth=auth,gate=gate)
         except Exception: return 0,{},""
     def looks_like(body,fields):
         # SPA fallbacks answer 200 HTML for every path; require real fields.
@@ -297,7 +363,7 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
     # CORS reflection probe: unauthenticated GETs with a foreign/null Origin.
     for origin in ("https://apex-cors-probe.invalid","null"):
         try:
-            s,h,b=fetch(url,timeout,None,{"Origin":origin})
+            s,h,b=fetch(url,timeout,None,{"Origin":origin},gate=gate)  # no auth: probe must stay unauthenticated
             hl={k.lower():v for k,v in h.items()}
             ctx.cors_probes.append({"origin":origin,
                 "acao":hl.get("access-control-allow-origin",""),
@@ -306,10 +372,11 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
     parsed=urllib.parse.urlparse(url)
     if parsed.scheme=="https": ctx.tls=tls_info(parsed.hostname,parsed.port or 443)
     return ctx
-def subdomains(domain,timeout=15):
+def subdomains(domain,timeout=15,gate=None):
     found=set()
     for url in (f"https://crt.sh/?q=%25.{domain}&output=json",f"https://api.hackertarget.com/hostsearch/?q={domain}"):
         try:
+            if gate is not None: gate.wait()
             req=urllib.request.Request(url,headers=UA)
             with urllib.request.urlopen(req,timeout=timeout) as r: text=r.read().decode("utf-8","ignore")
             if "crt.sh" in url:
@@ -326,18 +393,19 @@ def subdomains(domain,timeout=15):
 def resolve(host):
     try: return socket.gethostbyname(host)
     except Exception: return None
-def probe_host(host,timeout=6):
+def probe_host(host,timeout=6,gate=None):
     ip=resolve(host)
     if not ip: return {"host":host,"ip":None,"live":False}
     for scheme in ("https","http"):
         try:
-            s,h,b=fetch(f"{scheme}://{host}",timeout)
+            s,h,b=fetch(f"{scheme}://{host}",timeout,gate=gate)
             return {"host":host,"ip":ip,"live":True,"url":f"{scheme}://{host}","status":s,"tech":fingerprint(h,b),"title":(re.search(r"<title>(.*?)</title>",b,re.I|re.S).group(1).strip()[:80] if re.search(r"<title>(.*?)</title>",b,re.I|re.S) else "")}
         except Exception: continue
     return {"host":host,"ip":ip,"live":False}
-def recon(domain,threads=20,timeout=8):
-    subs=subdomains(domain)
+def recon(domain,threads=20,timeout=8,delay=0):
+    gate=DelayGate(delay)
+    subs=subdomains(domain,gate=gate)
     if domain not in subs: subs=[domain]+subs
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
-        hosts=list(ex.map(lambda h:probe_host(h,timeout),subs[:200]))
+        hosts=list(ex.map(lambda h:probe_host(h,timeout,gate),subs[:200]))
     return {"domain":domain,"subdomains":subs,"hosts":hosts,"live":[h for h in hosts if h.get("live")]}

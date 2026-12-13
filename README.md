@@ -21,6 +21,9 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 | Bounded same-origin crawl + sitemap seeding | ✅ |
 | JS endpoint discovery (classified, no probing) | ✅ |
 | SARIF 2.1.0 export + CI gate (`--fail-on`) | ✅ |
+| Authenticated scans (local JSON profile / env vars, secrets never printed) | ✅ |
+| Report diff vs previous JSON (`--diff`, CI regression gate) | ✅ |
+| Polite `--delay` + crawl scope (`--include`/`--exclude` path globs) | ✅ |
 | 15 hunting modules (CSRF, secrets, CORS reflection, exposed files, security.txt/robots, SRI, endpoints, tech…) | ✅ |
 | Attack-chain correlation with priority scoring | ✅ |
 | PoC drafts (HTML) + markdown report drafts | ✅ |
@@ -41,6 +44,12 @@ python3 -m apex demo
 python3 -m apex recon example.com --i-am-authorized --json recon.json
 python3 -m apex scan https://target.example --i-am-authorized --html report.html --json report.json --poc-dir pocs/
 python3 -m apex scan https://target.example --i-am-authorized --crawl-depth 2 --max-pages 50 --sarif report.sarif --fail-on high
+# Authenticated scan: credentials from a local profile file (never commit it)
+python3 -m apex scan https://target.example --i-am-authorized --auth-profile auth.json --delay 0.5 --exclude '/admin/*' --exclude '*/logout*'
+# ...or from the environment (APEX_AUTH_COOKIE / APEX_AUTH_HEADERS as JSON)
+APEX_AUTH_COOKIE='session=...' python3 -m apex scan https://target.example --i-am-authorized --auth-env
+# CI regression gate: fail only on findings that are new vs the last report
+python3 -m apex scan https://target.example --i-am-authorized --json report.json --diff previous-report.json --fail-on high
 ```
 
 ## Architecture
@@ -125,14 +134,20 @@ The AI planner is opt-in only: without `--ai` nothing is sent anywhere, even if 
 Built for authorized bug bounty and pentest work. No autonomous exploitation beyond validation checks. Respect program scope and rate limits.
 
 ## New in v1.3.0 — and its limits
-- **Bounded same-origin crawl** (`--crawl-depth 0-3`, default 1; `--max-pages 1-100`, default 20): BFS over links with the exact same scheme+host, static assets skipped, external links never followed, and the session cookie still stripped on cross-origin redirects. Forms, links, scripts and resources from crawled pages feed the existing checks. It is plain HTML parsing — no JS-rendered DOM, no form submission, no authenticated profiles yet. Redirects that leave the origin are not detected as a final-URL change (the body is still parsed, but its links are only followed if same-origin).
+- **Bounded same-origin crawl** (`--crawl-depth 0-3`, default 1; `--max-pages 1-100`, default 20): BFS over links with the exact same scheme+host, static assets skipped, external links never followed, and the session cookie still stripped on cross-origin redirects. Forms, links, scripts and resources from crawled pages feed the existing checks. It is plain HTML parsing — no JS-rendered DOM, no form submission, no authenticated profiles yet (added in v1.4.0). Redirects that leave the origin are not detected as a final-URL change (the body is still parsed, but its links are only followed if same-origin).
 - **sitemap.xml seeding**: `/sitemap.xml` (plus one sitemap-index level, max 3 sitemap files) seeds the crawl queue; only same-origin page URLs are kept. Disable with `--no-sitemap`.
 - **JS endpoint discovery**: endpoint paths referenced in same-origin JS are extracted, deduplicated and grouped by kind (api/auth/graphql/admin-internal/websocket) as info findings. APEX sends **no requests** to discovered endpoints; dynamically built URLs may be missed or shown with `{param}` placeholders.
 - **Tech fingerprint with confidence**: 30+ signatures; header/cookie evidence is `high`, content markers are `medium`/`high`. Still a heuristic — banners can be spoofed and markers can be stale.
 - **CI gate + SARIF**: `--fail-on <severity>` exits 1 when a finding is at or above that severity; `--sarif <path>` writes SARIF 2.1.0 with sanitized messages (cookies, tokens and sensitive query values redacted). SARIF locations point at the target URL, since findings are not source-file locations.
 
+## New in v1.4.0 — and its limits
+- **Authenticated scan profile** (`--auth-profile auth.json` and/or `--auth-env`): a local JSON file `{"cookie": "session=...", "headers": {"Authorization": "Bearer ..."}}` (or `"cookies": {"session": "..."}`), and/or `APEX_AUTH_COOKIE` / `APEX_AUTH_HEADERS` (JSON object) environment variables; env values merge over file values, and an explicit `--cookie` overrides the profile cookie. See `examples/auth-profile.example.json`. Credentials are sent only to the target origin — the Cookie and every profile header are stripped on cross-origin redirects (including https→http downgrades) — and the CORS reflection probes stay unauthenticated by design. Secret values (whole header, credential part after `Bearer`, cookie values, URL-encoded forms) are scrubbed from terminal/JSON/HTML/SARIF/PoC output, planner input and error messages, and profile validation errors never echo values. Limits: this is static credential injection only — no login flow, OAuth refresh, or CSRF-token fetching, so an expired session scans as logged-out. The profile file is plaintext: `chmod 600` it and never commit it (`.gitignore` covers `auth*.json`); scrubbing is exact-match, so a target reflecting a transformed (e.g. base64) credential would not be caught. Prefer profile/env over `--cookie`, whose value is visible in process lists.
+- **Report diff** (`--diff previous.json` on `scan`/`demo`/`report`): findings are matched by (id, module, title, evidence) and reported as new / fixed / remaining, with severity changes noted separately (sample: `examples/diff-sample.txt`); the diff is embedded as `diff` in `--json` output. Exit code: 1 when a **new** finding is at/above `--fail-on` (or any new finding when `--fail-on` is absent), so fixed/remaining findings alone don't fail CI. Limit: if evidence text itself changes (e.g. an endpoint list grows), that finding counts as fixed+new rather than remaining.
+- **Polite delay** (`--delay SECONDS`, 0–60, scan/recon): request *starts* are spaced at least that far apart across crawl, sitemap, JS, exposed-file, security.txt/robots and CORS probes (and recon sources/host probes), shared across threads. Requests can still be in flight concurrently; the one TLS handshake check is not delayed.
+- **Crawl scope** (`--include GLOB` / `--exclude GLOB`, repeatable): path-only glob patterns (`fnmatch`; `*` crosses `/`, e.g. `/admin/*`, `*/logout*`) filter sitemap seeds and discovered links; exclude wins, and a non-empty include list must match. The start URL you named is always fetched, and scope applies to crawling only — exposed-file, security.txt/robots, CORS and same-origin JS fetches from fetched pages are not scope-filtered. Query strings are not matched.
+
 ## Roadmap
-- [ ] Authenticated crawling profiles
+- [x] Authenticated crawling profiles (static cookie/headers; no login flow)
 - [ ] Parameter discovery + reflected-input checks
 - [ ] Subdomain takeover fingerprints
 - [x] SARIF output

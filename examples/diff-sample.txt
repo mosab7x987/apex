@@ -1,0 +1,7 @@
+APEX diff vs previous report: new=1 fixed=1 remaining=1
+== NEW (1) ==
+[MEDIUM  ] cors             CORS wildcard origin — Access-Control-Allow-Origin: *
+== FIXED (1) ==
+[HIGH    ] headers          HSTS missing — strict-transport-security header absent
+== REMAINING (1) ==
+[MEDIUM  ] headers          Clickjacking protection missing — No X-Frame-Options / frame-ancestors

@@ -269,7 +269,7 @@ def test_sarif_structure_and_sanitization():
     doc=json.loads(to_sarif(summary("https://x.example/?api_key=shouldnotleak",fs,[])))
     assert doc["version"]=="2.1.0" and doc["$schema"].endswith("sarif-2.1.0.json")
     run=doc["runs"][0]
-    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.3.0"
+    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.4.0"
     assert len(run["tool"]["driver"]["rules"])==2 and len(run["results"])==2
     assert run["results"][0]["level"]=="error" and run["results"][1]["level"]=="note"
     blob=json.dumps(doc)
@@ -291,3 +291,311 @@ def test_demo_shows_endpoints_and_tech():
     fs=run_checks(demo_context())
     ids={f.id for f in fs}
     assert {"endpoints-api","endpoints-graphql","endpoints-admin-internal","tech-fingerprint"}<=ids
+
+# --- v1.4.0 auth profile / diff / delay / crawl scope ---
+def test_auth_profile_file_and_env_merge(tmp_path):
+    import json
+    from apex.auth import load_auth_profile
+    secret="tok-SECRETVALUE-123456"
+    path=tmp_path/"auth.json"
+    path.write_text(json.dumps({"cookies":{"session":"sess-SECRETVALUE-abcdef"},
+        "headers":{"Authorization":"Bearer "+secret,"X-Team":"blue"}}))
+    env={"APEX_AUTH_HEADERS":json.dumps({"x-team":"red","X-Extra":"extra-SECRETVALUE-999"}),
+         "APEX_AUTH_COOKIE":"session=env-SECRETVALUE-777"}
+    prof=load_auth_profile(str(path),environ=env)
+    assert prof.headers["Authorization"]=="Bearer "+secret
+    assert prof.headers["x-team"]=="red" and "X-Team" not in prof.headers  # env wins, case-insensitive
+    assert prof.cookie=="session=env-SECRETVALUE-777"  # env cookie wins
+    assert secret not in repr(prof) and "env-SECRETVALUE" not in repr(prof)
+    assert "Authorization" in repr(prof)
+    env_only=load_auth_profile(use_env=True,environ={"APEX_AUTH_COOKIE":"a=b-SECRETVALUE-1"})
+    assert env_only.cookie.startswith("a=")
+    assert load_auth_profile(environ={}) is None
+def test_auth_profile_errors_never_echo_secrets(tmp_path):
+    import json
+    from apex.auth import load_auth_profile,AuthProfileError
+    secret="leakme-SECRETVALUE-424242"
+    cases=[
+        {"headers":{"X-Bad":"ok\r\nInjected: "+secret}},
+        {"headers":{"Host":"evil.example","Authorization":secret}},
+        {"headers":{"Cookie":"session="+secret}},
+        {"bogus":secret},
+        {"cookie":"session="+secret,"cookies":{"a":"b"}},
+        {"headers":{"Bad Name":secret}},
+    ]
+    for i,data in enumerate(cases):
+        path=tmp_path/f"auth{i}.json"; path.write_text(json.dumps(data))
+        try:
+            load_auth_profile(str(path),environ={}); assert False, data.keys()
+        except AuthProfileError as e:
+            assert secret not in str(e)
+    bad=tmp_path/"bad.json"; bad.write_text('{"headers": {"Authorization": "'+secret)  # invalid JSON
+    try:
+        load_auth_profile(str(bad),environ={}); assert False
+    except AuthProfileError as e:
+        assert secret not in str(e)
+    try:
+        load_auth_profile(use_env=True,environ={"APEX_AUTH_HEADERS":'{"Authorization": "'+secret})
+        assert False
+    except AuthProfileError as e:
+        assert secret not in str(e)
+    try:
+        load_auth_profile(use_env=True,environ={}); assert False
+    except AuthProfileError:
+        pass
+def test_redact_and_scrub_secrets():
+    from apex.auth import AuthProfile,redact_secrets,scrub
+    prof=AuthProfile({"Authorization":"Bearer tok SECRETVALUE/+"},"session=cook-SECRETVALUE-1")
+    secrets=prof.secret_values()
+    text="h=Bearer tok SECRETVALUE/+ enc=Bearer%20tok%20SECRETVALUE%2F%2B c=cook-SECRETVALUE-1"
+    out=redact_secrets(text,secrets)
+    assert "SECRETVALUE" not in out and "[redacted]" in out
+    data=scrub({"a":["cook-SECRETVALUE-1",{"b":"x cook-SECRETVALUE-1 y"}],"n":3},secrets)
+    assert "SECRETVALUE" not in str(data) and data["n"]==3
+def test_auth_headers_stripped_cross_origin_only():
+    import urllib.request
+    from apex.recon import CookieSafeRedirectHandler
+    handler=CookieSafeRedirectHandler({"x-custom-auth"})
+    headers={"Cookie":"session=s","Authorization":"Bearer t","X-Custom-Auth":"v","X-Keep":"1"}
+    req=urllib.request.Request("https://a.example/x",headers=headers)
+    new=handler.redirect_request(req,None,302,"Found",{},"https://b.example/y")
+    names={k.lower() for k in list(new.headers)+list(new.unredirected_hdrs)}
+    assert not ({"cookie","authorization","x-custom-auth"} & names) and "x-keep" in names
+    req=urllib.request.Request("https://a.example/x",headers=headers)
+    new=handler.redirect_request(req,None,302,"Found",{},"https://a.example/y")
+    names={k.lower() for k in list(new.headers)+list(new.unredirected_hdrs)}
+    assert {"cookie","authorization","x-custom-auth"} <= names  # same origin keeps auth
+    req=urllib.request.Request("https://a.example/x",headers=headers)
+    new=handler.redirect_request(req,None,302,"Found",{},"http://a.example/y")
+    names={k.lower() for k in list(new.headers)+list(new.unredirected_hdrs)}
+    assert "cookie" not in names and "authorization" not in names  # downgrade strips too
+def _auth_server(secret):
+    import threading
+    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+    seen=[]
+    class H(BaseHTTPRequestHandler):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            seen.append((self.path,dict(self.headers)))
+            if self.path=="/":
+                # Reflect the secret into the page: reports must still scrub it.
+                body=(f'<html><a href="/private">p</a>'
+                      f'<a href="/login?next={secret}">l</a></html>')
+                status=200
+            elif self.path=="/private":
+                body='<form action="/transfer" method="post"><input name="amount"></form>'; status=200
+            else:
+                body="nope"; status=404
+            data=body.encode(); self.send_response(status)
+            self.send_header("Content-Length",str(len(data))); self.end_headers()
+            self.wfile.write(data)
+    srv=ThreadingHTTPServer(("127.0.0.1",0),H)
+    threading.Thread(target=srv.serve_forever,daemon=True).start()
+    return srv,seen
+def test_cli_scan_auth_profile_no_leak_anywhere(tmp_path):
+    import contextlib,io,json,apex.cli as cli
+    secret="tok-SECRETVALUE-abcdef123456"
+    cookie_secret="sess-SECRETVALUE-xyz789"
+    profile=tmp_path/"auth.json"
+    profile.write_text(json.dumps({"cookie":f"session={cookie_secret}",
+        "headers":{"Authorization":"Bearer "+secret}}))
+    srv,seen=_auth_server(secret)
+    out_json=tmp_path/"r.json"; out_html=tmp_path/"r.html"; out_sarif=tmp_path/"r.sarif"
+    poc_dir=tmp_path/"pocs"
+    stdout,stderr=io.StringIO(),io.StringIO()
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        with contextlib.redirect_stdout(stdout),contextlib.redirect_stderr(stderr):
+            code=cli.main(["scan",base+"/","--i-am-authorized","--auth-profile",str(profile),
+                           "--json",str(out_json),"--html",str(out_html),
+                           "--sarif",str(out_sarif),"--poc-dir",str(poc_dir)])
+    finally:
+        srv.shutdown()
+    assert code==0
+    blob=stdout.getvalue()+stderr.getvalue()+out_json.read_text()+out_html.read_text()+out_sarif.read_text()
+    blob+="".join(p.read_text() for p in poc_dir.iterdir())
+    assert secret not in blob and cookie_secret not in blob
+    assert "[redacted]" in blob  # reflected secret was scrubbed, not just absent
+    root_headers=[h for path,h in seen if path=="/"][0]
+    assert root_headers.get("Authorization")=="Bearer "+secret
+    assert cookie_secret in root_headers.get("Cookie","")
+    cors=[h for path,h in seen if h.get("Origin")]
+    assert cors and all("Authorization" not in h and "Cookie" not in h for h in cors)
+    data=json.loads(out_json.read_text())
+    assert data["crawl"]["authenticated"] is True
+    assert any(p["url"].endswith("/private") for p in data["pages"])
+def test_cli_auth_profile_error_exit2_no_leak(tmp_path):
+    import contextlib,io,json,apex.cli as cli
+    secret="err-SECRETVALUE-31337"
+    profile=tmp_path/"auth.json"
+    profile.write_text(json.dumps({"headers":{"X-Bad":"a\r\nB: "+secret}}))
+    stderr=io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        code=cli.main(["scan","http://127.0.0.1:9/","--i-am-authorized",
+                       "--auth-profile",str(profile)])
+    assert code==2 and secret not in stderr.getvalue()
+def _report(findings,target="https://x.example/"):
+    return {"target":target,"score":50,"grade":"D","tech":[],"findings":findings,"chains":[]}
+def _finding(fid,sev="low",evidence="ev",module="m",title="T"):
+    return {"id":fid,"title":title,"severity":sev,"module":module,
+            "target":"https://x.example/","evidence":evidence,"recommendation":"fix"}
+def test_diff_new_fixed_remaining_severity_change():
+    from apex.diff import diff_reports,diff_terminal
+    prev=_report([_finding("a","high"),_finding("b"),_finding("c","medium"),
+                  _finding("dup",evidence="same"),_finding("dup",evidence="same")])
+    curr=_report([_finding("a","critical"),_finding("c","medium"),_finding("d"),
+                  _finding("dup",evidence="same")])
+    diff=diff_reports(prev,curr)
+    assert diff["counts"]=={"new":1,"fixed":2,"remaining":3}  # b + one dup fixed
+    assert diff["new"][0]["id"]=="d" and {f["id"] for f in diff["fixed"]}=={"b","dup"}
+    assert diff["severity_changes"]==[{"id":"a","title":"T","from":"high","to":"critical"}]
+    term=diff_terminal(diff)
+    assert "new=1 fixed=2 remaining=3" in term and "severity changed" in term
+    changed=diff_reports(prev,_report([],target="https://y.example/"))
+    assert changed["target_changed"] and "target changed" in diff_terminal(changed)
+    leaky=diff_reports(_report([]),_report([_finding("x",evidence="Cookie: session=topsecretvalue")]))
+    assert "topsecretvalue" not in str(leaky)
+def test_diff_gate_and_cli_exit_codes(tmp_path):
+    import contextlib,io,json,apex.cli as cli
+    from apex.diff import diff_reports,diff_has_new
+    prev=_report([_finding("a","high")])
+    same=diff_reports(prev,_report([_finding("a","high")]))
+    assert not diff_has_new(same) and not diff_has_new(same,"low")
+    regressed=diff_reports(prev,_report([_finding("a","high"),_finding("new-low","low")]))
+    assert diff_has_new(regressed) and diff_has_new(regressed,"low")
+    assert not diff_has_new(regressed,"high")  # new finding below the gate
+    prev_path=tmp_path/"prev.json"; prev_path.write_text(json.dumps(prev))
+    curr_path=tmp_path/"curr.json"
+    curr_path.write_text(json.dumps(_report([_finding("a","high"),_finding("new-low","low")])))
+    out_path=tmp_path/"out.json"; stdout=io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+        assert cli.main(["report",str(curr_path),"--diff",str(prev_path),
+                         "--json",str(out_path)])==1  # new finding fails CI
+        assert cli.main(["report",str(curr_path),"--diff",str(prev_path),
+                         "--fail-on","critical"])==0  # below gate, nothing at/above critical
+        assert cli.main(["report",str(prev_path),"--diff",str(prev_path)])==0  # no regression
+    assert "APEX diff" in stdout.getvalue()
+    assert json.loads(out_path.read_text())["diff"]["counts"]["new"]==1
+    stderr=io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        assert cli.main(["report",str(curr_path),"--diff",str(tmp_path/"missing.json")])==2
+    bad=tmp_path/"bad.json"; bad.write_text('{"nope": true}')
+    with contextlib.redirect_stderr(stderr):
+        assert cli.main(["report",str(curr_path),"--diff",str(bad)])==2
+def test_delay_gate_spacing_and_validation():
+    from apex.recon import DelayGate,validate_delay
+    clock=[100.0]; sleeps=[]
+    def fake_sleep(seconds):
+        sleeps.append(seconds); clock[0]+=seconds
+    gate=DelayGate(2.0,sleep_fn=fake_sleep,clock=lambda:clock[0])
+    gate.wait(); assert sleeps==[]  # first request never delayed
+    clock[0]+=0.5; gate.wait(); assert sleeps==[1.5]
+    gate.wait(); assert sleeps==[1.5,2.0]
+    assert validate_delay(0)==0 and validate_delay(60)==60
+    for bad in (-1,61):
+        try:
+            validate_delay(bad); assert False
+        except ValueError:
+            pass
+def test_delay_applied_in_build_context():
+    import time
+    from apex.recon import build_context
+    routes={"/":(200,'<a href="/a">a</a>'),"/a":(200,"ok")}
+    srv,hits=_local_server(routes)
+    times=[]
+    orig_hits=hits
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        start=time.monotonic()
+        c=build_context(base+"/",timeout=5,crawl_depth=1,max_pages=5,delay=0.05)
+        elapsed=time.monotonic()-start
+    finally:
+        srv.shutdown()
+    # ~15 network probes (crawl+sitemap+exposed+security/robots+CORS), each
+    # start spaced 0.05s: total must clearly exceed the no-delay runtime.
+    assert len(orig_hits)>=10 and elapsed>=0.4
+    assert c.crawl["delay"]==0.05
+def test_cli_delay_validation():
+    import contextlib,io,apex.cli as cli
+    stderr=io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        assert cli.main(["scan","http://127.0.0.1:9/","--i-am-authorized","--delay","999"])==2
+        assert cli.main(["demo","--delay","1"])==2
+def test_scope_include_exclude_semantics():
+    from apex.recon import compile_scope,in_scope
+    inc,exc=compile_scope(["/app/*"],["/app/admin/*","*/logout*"])
+    assert in_scope("https://x.example/app/home",inc,exc)
+    assert not in_scope("https://x.example/app/admin/panel",inc,exc)  # exclude wins
+    assert not in_scope("https://x.example/app/logout",inc,exc)
+    assert not in_scope("https://x.example/other",inc,exc)  # include must match
+    inc2,_=compile_scope(["app/*"],None)
+    assert inc2==["/app/*"]  # normalized
+    assert in_scope("https://x.example/anything",[],[])  # no scope = all
+    assert in_scope("https://x.example/a/b/c",[],["/a/*"]) is False  # * crosses /
+    try:
+        compile_scope(["/ok","bad\npattern"],None); assert False
+    except ValueError:
+        pass
+def test_crawl_scope_filters_links_and_seeds():
+    from apex.recon import crawl
+    routes={"/":(200,'<a href="/public">p</a><a href="/admin/panel">a</a><a href="/logout">l</a>'),
+            "/public":(200,"ok"),"/admin/panel":(200,"secret"),"/logout":(200,"bye"),
+            "/seeded":(200,"seed"),"/admin/seeded":(200,"no")}
+    srv,hits=_local_server(routes)
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        stats={}
+        pages=crawl(base+"/",timeout=5,max_pages=10,max_depth=1,
+                    seed_urls=[base+"/seeded",base+"/admin/seeded"],
+                    exclude=["/admin/*","*/logout*"],stats=stats)
+        visited=[p["url"].replace(base,"") for p in pages]
+        assert visited==["/","/seeded","/public"]
+        assert stats["skipped_scope"]==3
+        assert not any("admin" in h or "logout" in h for h in hits)
+        pages=crawl(base+"/",timeout=5,max_pages=10,max_depth=1,include=["/public"])
+        assert [p["url"].replace(base,"") for p in pages]==["/","/public"]
+    finally:
+        srv.shutdown()
+def test_sitemap_seeds_respect_scope():
+    from apex.recon import build_context
+    routes={"/":(200,"<html>home</html>"),
+            "/sitemap.xml":(200,'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                                 '<url><loc>{B}/keep</loc></url>'
+                                 '<url><loc>{B}/admin/hidden</loc></url></urlset>'),
+            "/keep":(200,"ok"),"/admin/hidden":(200,"no")}
+    srv,hits=_local_server(routes)
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        routes["/sitemap.xml"]=(200,routes["/sitemap.xml"][1].replace("{B}",base))
+        c=build_context(base+"/",timeout=5,crawl_depth=1,max_pages=10,exclude=["/admin/*"])
+    finally:
+        srv.shutdown()
+    assert c.crawl["sitemap_urls"]==1 and c.crawl["exclude"]==["/admin/*"]
+    assert not any("admin" in h for h in hits)
+def test_version_140():
+    import apex
+    assert apex.__version__=="1.4.0"
+def test_cli_scan_auth_env_cookie_precedence_and_exclude(tmp_path):
+    import contextlib,io,json,os,apex.cli as cli
+    secret="env-SECRETVALUE-555111"
+    srv,seen=_auth_server(secret)
+    old=os.environ.get("APEX_AUTH_HEADERS")
+    os.environ["APEX_AUTH_HEADERS"]=json.dumps({"Authorization":"Bearer "+secret})
+    stdout,stderr=io.StringIO(),io.StringIO()
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        with contextlib.redirect_stdout(stdout),contextlib.redirect_stderr(stderr):
+            code=cli.main(["scan",base+"/","--i-am-authorized","--auth-env",
+                           "--cookie","session=cli-SECRETVALUE-222",
+                           "--exclude","/private","--delay","0.01"])
+    finally:
+        srv.shutdown()
+        if old is None: os.environ.pop("APEX_AUTH_HEADERS",None)
+        else: os.environ["APEX_AUTH_HEADERS"]=old
+    assert code==0
+    assert secret not in stdout.getvalue()+stderr.getvalue()
+    assert "cli-SECRETVALUE-222" not in stdout.getvalue()
+    root=[h for path,h in seen if path=="/"][0]
+    assert root.get("Authorization")=="Bearer "+secret
+    assert "cli-SECRETVALUE-222" in root.get("Cookie","")  # explicit --cookie wins
+    assert not any(path=="/private" for path,h in seen)  # scope honored via CLI
