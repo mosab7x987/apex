@@ -18,7 +18,7 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 |---|---|
 | Subdomain recon (crt.sh + hackertarget) | ✅ |
 | Live probing + tech fingerprinting (20+ techs) | ✅ |
-| 10 hunting modules (CSRF, secrets, CORS, exposed files…) | ✅ |
+| 13 hunting modules (CSRF, secrets, CORS reflection, exposed files, security.txt/robots, SRI…) | ✅ |
 | Attack-chain correlation with priority scoring | ✅ |
 | PoC drafts (HTML) + markdown report drafts | ✅ |
 | Dark HTML + JSON reports | ✅ |
@@ -51,72 +51,61 @@ flowchart LR
 
 | Module | Hunts |
 |---|---|
-| headers | HSTS, CSP, clickjacking, banners, plain HTTP |
+| headers | HSTS, CSP, clickjacking, version-disclosing headers (Server, X-Powered-By, X-AspNet-Version, X-Generator…), plain HTTP |
 | cookies | SameSite / HttpOnly / Secure |
-| cors | wildcard + credentials |
+| cors | wildcard + credentials, arbitrary/null Origin reflection probe |
 | exposed-files | .env, .git, backups, phpinfo, dumps |
 | csrf | tokenless state-changing forms, GET actions |
 | js-secrets | 22 secret patterns, redacted evidence |
 | open-redirect | redirect parameters |
-| directory-listing | index pages |
+| directory-listing | Apache/nginx/python/Tomcat/IIS autoindex signatures on the fetched page |
 | tls | version + certificate expiry |
-| mixed-content | http resources on https |
+| mixed-content | active/passive http resources on https pages |
+| sri | cross-origin scripts/styles without (or with malformed) Subresource Integrity |
+| security-txt | missing /.well-known/security.txt, missing Contact/Expires, expired (RFC 9116) |
+| robots | sensitive-looking Disallow paths disclosed in robots.txt |
 
 ## Attack chains
 
 APEX correlates findings into exploitable paths, e.g. *exposed secret + permissive CORS → account takeover*, *no CSRF token + no SameSite → exploitable CSRF*, *exposed .git/.env → source/secrets disclosure*, each with a priority score.
 
-## Sample demo output (real)
+## Sample demo output (real, abridged)
 
 ```text
 APEX  target=https://demo.apex.local/  score=0/100 grade=F
-tech=nginx, React  findings=23  chains=6
-[HIGH    ] headers          HSTS missing — strict-transport-security header absent
-[HIGH    ] headers          Content-Security-Policy missing — content-security-policy header absent
-[MEDIUM  ] headers          X-Content-Type-Options missing — x-content-type-options header absent
-[LOW     ] headers          Referrer-Policy missing — referrer-policy header absent
-[LOW     ] headers          Permissions-Policy missing — permissions-policy header absent
-[MEDIUM  ] headers          Clickjacking protection missing — No X-Frame-Options / frame-ancestors
-[LOW     ] headers          server banner disclosed — nginx/1.18
-[MEDIUM  ] cookies          Cookie without SameSite — session
-[MEDIUM  ] cookies          Cookie without HttpOnly — session
-[MEDIUM  ] cookies          Cookie without Secure — session
+tech=nginx, React  findings=26  chains=6
+== CRITICAL (7) ==
 [CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
+           fix: Reflect only trusted origins when credentials are allowed.
 [CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200
+           fix: Remove/block access to sensitive files.
 [CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200
-[HIGH    ] exposed-files    Exposed sensitive file /phpinfo.php — GET /phpinfo.php -> 200
+           fix: Remove/block access to sensitive files.
 [CRITICAL] csrf             State-changing form without anti-CSRF token — POST /account/email fields=['email']
+           fix: Add per-session anti-CSRF token and verify server-side.
 [CRITICAL] csrf             State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to']
-[HIGH    ] csrf             Sensitive action via GET — GET /account/delete
+           fix: Add per-session anti-CSRF token and verify server-side.
 [CRITICAL] js-secrets       Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28)
-[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/i****(len=19)
+           fix: Remove secrets from client code; rotate exposed credentials.
 [CRITICAL] js-secrets       Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20)
-[MEDIUM  ] open-redirect    Possible open-redirect parameter — https://demo.apex.local/login?next=https://evil.example
-[MEDIUM  ] tls              TLS certificate expiring soon — 12 days left
-[MEDIUM  ] mixed-content    Mixed content on HTTPS page — http:// resource on https page
-[CHAIN 98] Exposed secret + permissive CORS -> account takeover path
-[CHAIN 97] Environment secrets disclosure via .env
-[CHAIN 95] Exploitable CSRF (no token + no SameSite)
-[CHAIN 94] Source disclosure via exposed .git
-[CHAIN 82] Clickjacking + CSRF UI redress
-[CHAIN 78] Open redirect + weak cookie flags -> phishing/session risk
-
-Next steps:
- - Validate chain first: Exposed secret + permissive CORS -> account takeover path (priority 98).
- - Validate chain first: Environment secrets disclosure via .env (priority 97).
- - Validate chain first: Exploitable CSRF (no token + no SameSite) (priority 95).
- - Validate chain first: Source disclosure via exposed .git (priority 94).
- - Validate chain first: Clickjacking + CSRF UI redress (priority 82).
- - Validate chain first: Open redirect + weak cookie flags -> phishing/session risk (priority 78).
- - Verify critical finding: CORS wildcard with credentials — ACAO:* + credentials:true
- - Verify critical finding: Exposed sensitive file /.env — GET /.env -> 200
- - Verify critical finding: Exposed sensitive file /.git/config — GET /.git/config -> 200
- - Verify critical finding: State-changing form without anti-CSRF token — POST /account/email fields=['email']
- - Verify critical finding: State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to']
- - Verify critical finding: Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28)
- - Verify critical finding: Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20)
- - Verify high finding: HSTS missing — strict-transport-security header absent
+           fix: Remove secrets from client code; rotate exposed credentials.
+== HIGH (4) ==
+[HIGH    ] headers          HSTS missing — strict-transport-security header absent
+           fix: Add a strict strict-transport-security header.
+[HIGH    ] headers          Content-Security-Policy missing — content-security-policy header absent
+           fix: Add a strict content-security-policy header.
+... (abridged; full real output in examples/sample-output.txt)
 ```
+
+## Reports
+Findings are grouped by severity (critical → info) in the terminal, HTML and JSON (`by_severity`) reports, each with a short remediation recommendation (`fix:` line in the terminal).
+
+## New in v1.2.0 — and its limits
+- **security.txt / robots.txt**: one GET each (`/.well-known/security.txt`, falling back to `/security.txt`). SPA-style 200-HTML fallbacks are not counted as found. robots.txt sensitive paths are a disclosure lead only — APEX does not probe those paths, and a `Disallow` entry says nothing about whether the path is actually protected.
+- **CORS Origin reflection**: two unauthenticated GETs to the target URL with a foreign (`https://apex-cors-probe.invalid`) and a `null` Origin. No preflight (OPTIONS) and no per-endpoint probing, so reflection that only happens on authenticated API routes will be missed.
+- **Mixed content / SRI**: parsed from the fetched page's markup only (no crawling, no JS-rendered DOM). SRI is flagged for cross-origin scripts/stylesheets; whether a present hash actually matches the resource is not verified.
+- **Directory listing / version headers**: signature heuristics on the fetched page and response headers; no directory brute-forcing.
+All of these are leads to verify manually, like the existing modules.
 
 ## AI planner (optional)
 

@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from datetime import datetime,timezone
 from .models import TargetContext
-UA={"User-Agent":"APEX/1.1 authorized-security-audit"}
+UA={"User-Agent":"APEX/1.2 authorized-security-audit"}
 TECH=[("WordPress",r"wp-content|wp-includes"),("Drupal",r"Drupal|drupal"),("Joomla",r"Joomla"),("Laravel",r"laravel_session|XSRF-TOKEN"),
 ("Django",r"csrftoken|__admin_media"),("Rails",r"authenticity_token|_session_id"),("React",r"react|__NEXT_DATA__"),("Next.js",r"__NEXT_DATA__|_next/static"),
 ("Vue",r"vue|__NUXT__"),("Angular",r"ng-version|angular"),("jQuery",r"jquery"),("Bootstrap",r"bootstrap"),
@@ -13,11 +13,14 @@ def fingerprint(headers,body):
     blob=" ".join(f"{k}:{v}" for k,v in headers.items())+" "+(body or "")[:20000]
     return [name for name,pat in TECH if re.search(pat,blob,re.I)]
 class Parser(HTMLParser):
-    def __init__(self): super().__init__();self.links=[];self.scripts=[];self.forms=[];self._form=None
+    def __init__(self): super().__init__();self.links=[];self.scripts=[];self.forms=[];self.resources=[];self._form=None
     def handle_starttag(self,tag,attrs):
         a=dict(attrs)
         if tag=="a" and a.get("href"): self.links.append(a["href"])
         if tag=="script" and a.get("src"): self.scripts.append(a["src"])
+        if tag in ("script","link","img","iframe","source","video","audio","embed","object","form"):
+            url=a.get("src") or a.get("href") or a.get("data") or (a.get("action") if tag=="form" else None)
+            if url: self.resources.append({"tag":tag,"url":url,"integrity":a.get("integrity",""),"rel":a.get("rel","")})
         if tag=="form": self._form={"action":a.get("action",""),"method":a.get("method","get"),"fields":[]}
         if tag in ("input","select","textarea") and self._form is not None and a.get("name"): self._form["fields"].append(a["name"])
     def handle_endtag(self,tag):
@@ -27,6 +30,11 @@ def parse_html(body):
     try:p.feed(body or "")
     except Exception:pass
     return p.links,p.scripts,p.forms
+def parse_resources(body):
+    p=Parser()
+    try:p.feed(body or "")
+    except Exception:pass
+    return p.resources
 def _origin(url):
     u=urllib.parse.urlparse(url); return (u.scheme.lower(),u.netloc.lower())
 class CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -38,9 +46,10 @@ class CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 for key in [k for k in store if k.lower()=="cookie"]:
                     del store[key]
         return new
-def fetch(url,timeout=10,cookie=None):
+def fetch(url,timeout=10,cookie=None,extra_headers=None):
     h=dict(UA)
     if cookie:h["Cookie"]=cookie
+    if extra_headers:h.update(extra_headers)
     req=urllib.request.Request(url,headers=h)
     opener=urllib.request.build_opener(CookieSafeRedirectHandler())
     try:
@@ -102,6 +111,32 @@ def build_context(url,timeout=10,cookie=None,threads=10):
         except Exception: return path,0
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         for path,s in ex.map(probe,EXPOSED_PATHS): ctx.exposed[path]=s
+    ctx.resources=[{**r,"url":urllib.parse.urljoin(base,r["url"])} for r in parse_resources(body)]
+    def get_text(path):
+        try: return fetch(urllib.parse.urljoin(base,path),timeout,cookie)
+        except Exception: return 0,{},""
+    def looks_like(body,fields):
+        # SPA fallbacks answer 200 HTML for every path; require real fields.
+        return bool(body) and not body.lstrip().lower().startswith(("<!doctype","<html")) \
+            and bool(re.search(r"(?im)^\s*(?:"+fields+r")\s*:",body))
+    s,h,b=get_text("/.well-known/security.txt")
+    if not (s==200 and looks_like(b,"contact|expires|policy|encryption")):
+        s2,h2,b2=get_text("/security.txt")
+        if s2==200 and looks_like(b2,"contact|expires|policy|encryption"): s,b=s2,b2
+        else: s,b=s2,""
+    ctx.security_txt={"found":bool(b),"status":s,"body":b}
+    s,h,b=get_text("/robots.txt")
+    found=s==200 and looks_like(b,"user-agent|disallow|allow|sitemap")
+    ctx.robots={"found":found,"status":s,"body":b if found else ""}
+    # CORS reflection probe: unauthenticated GETs with a foreign/null Origin.
+    for origin in ("https://apex-cors-probe.invalid","null"):
+        try:
+            s,h,b=fetch(url,timeout,None,{"Origin":origin})
+            hl={k.lower():v for k,v in h.items()}
+            ctx.cors_probes.append({"origin":origin,
+                "acao":hl.get("access-control-allow-origin",""),
+                "credentials":hl.get("access-control-allow-credentials","").lower()=="true"})
+        except Exception: pass
     parsed=urllib.parse.urlparse(url)
     if parsed.scheme=="https": ctx.tls=tls_info(parsed.hostname,parsed.port or 443)
     return ctx

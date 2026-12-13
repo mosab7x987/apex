@@ -1,4 +1,6 @@
 import re
+from datetime import datetime,timezone
+from urllib.parse import urlparse
 from ..models import Finding
 def F(id,title,sev,mod,ctx,ev="",rec=""): return Finding(id,title,sev,mod,ctx.url,ev,rec)
 def check_headers(ctx):
@@ -10,8 +12,12 @@ def check_headers(ctx):
         if name not in h: out.append(F("hdr-"+name,title,sev,"headers",ctx,f"{name} header absent",f"Add a strict {name} header."))
     if "x-frame-options" not in h and "frame-ancestors" not in h.get("content-security-policy",""):
         out.append(F("clickjacking","Clickjacking protection missing","medium","headers",ctx,"No X-Frame-Options / frame-ancestors","Add X-Frame-Options: DENY or CSP frame-ancestors."))
-    for b in ("server","x-powered-by"):
-        if b in h: out.append(F("banner-"+b,f"{b} banner disclosed","low","headers",ctx,h[b],"Remove version banners."))
+    for b in ("server","x-powered-by","x-aspnet-version","x-aspnetmvc-version",
+              "x-generator","x-drupal-version","x-wordpress-version","via"):
+        if b in h and h[b].strip():
+            kind="version" if re.search(r"\d+\.\d+",h[b]) else "banner"
+            out.append(F("banner-"+b,f"{b} {kind} disclosed","low","headers",ctx,h[b][:120],
+                         "Remove or genericize version-disclosing headers."))
     if ctx.url.startswith("http://"): out.append(F("plain-http","Plain HTTP (no TLS)","critical","headers",ctx,ctx.url,"Redirect all traffic to HTTPS."))
     return out
 def check_cookies(ctx):
@@ -25,6 +31,20 @@ def check_cookies(ctx):
     return out
 def check_cors(ctx):
     h={k.lower():v for k,v in ctx.headers.items()}; out=[]
+    # Active probe results (see recon.build_context): a foreign Origin was
+    # sent and the response checked for reflection. Heuristic: one probe
+    # origin + "null", no preflight, root URL only.
+    for probe in getattr(ctx,"cors_probes",[]) or []:
+        origin=probe.get("origin",""); acao_p=(probe.get("acao") or "").strip()
+        cred_p=bool(probe.get("credentials"))
+        if origin and acao_p==origin:
+            if origin=="null":
+                title,sev="CORS reflects null origin","high" if cred_p else "medium"
+            else:
+                title,sev="CORS reflects arbitrary Origin","critical" if cred_p else "high"
+            ev=f"Origin: {origin} -> Access-Control-Allow-Origin: {acao_p}"+(" + credentials:true" if cred_p else "")
+            out.append(F("cors-origin-reflection",title,sev,"cors",ctx,ev,
+                         "Allowlist trusted origins exactly; never reflect arbitrary Origin, especially with credentials."))
     acao=h.get("access-control-allow-origin",""); cred=h.get("access-control-allow-credentials","").lower()=="true"
     if acao=="*" and cred: out.append(F("cors-wildcard-cred","CORS wildcard with credentials","critical","cors",ctx,"ACAO:* + credentials:true","Reflect only trusted origins when credentials are allowed."))
     elif acao=="*": out.append(F("cors-wildcard","CORS wildcard origin","medium","cors",ctx,"Access-Control-Allow-Origin: *","Restrict CORS to trusted origins."))
@@ -89,9 +109,20 @@ def check_open_redirect(ctx):
         if re.search(r"[?&](next|redirect|url|return|continue|dest)=",link,re.I):
             out.append(F("open-redirect","Possible open-redirect parameter","medium","open-redirect",ctx,link,"Allowlist redirect destinations."))
     return out
+LISTING_PATTERNS=[r"<title>\s*Index of /",r"<h1>\s*Index of /",
+    r"<title>\s*Directory listing for /",r"<title>\s*Directory Listing For /",
+    r"\[To Parent Directory\]",r">\s*Parent Directory\s*</a>[^<]*(?:<[^>]+>\s*)*(?:Last modified|Size)"]
 def check_dir_listing(ctx):
-    if re.search(r"Index of /|Directory listing for",ctx.body or ""):
-        return [F("dir-listing","Directory listing enabled","high","directory-listing",ctx,"Index page detected","Disable directory listing.")]
+    # Heuristic on the fetched page body only (no directory brute-forcing):
+    # Apache/nginx/python/Tomcat/IIS autoindex signatures.
+    body=ctx.body or ""
+    if "directory listing denied" in body.lower(): return []
+    for pat in LISTING_PATTERNS:
+        m=re.search(pat,body,re.I|re.S)
+        if m:
+            return [F("dir-listing","Directory listing enabled","high","directory-listing",ctx,
+                      "Autoindex signature: "+re.sub(r"\s+"," ",m.group(0))[:80],
+                      "Disable directory listing/autoindex and serve an index page or 403.")]
     return []
 def check_tls(ctx):
     out=[];t=ctx.tls or {}
@@ -99,7 +130,97 @@ def check_tls(ctx):
     if t.get("version") in ("TLSv1","TLSv1.1","SSLv3"): out.append(F("tls-old","Outdated TLS version","high","tls",ctx,t["version"],"Disable TLS < 1.2."))
     if isinstance(t.get("days_left"),int) and t["days_left"]<30: out.append(F("tls-expiry","TLS certificate expiring soon","medium","tls",ctx,f"{t['days_left']} days left","Renew certificate."))
     return out
+RESOURCE_RE=re.compile(r"<(script|link|img|iframe|source|video|audio|embed|object|form)\b([^>]*)>",re.I)
+ATTR_RE=re.compile(r"""(\w[\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+def _resources(ctx):
+    """Subresources from recon's parser, or a regex fallback on the body."""
+    if getattr(ctx,"resources",None): return ctx.resources
+    out=[]
+    for tag,attrs in RESOURCE_RE.findall(ctx.body or ""):
+        a={k.lower():(v1 or v2 or v3) for k,v1,v2,v3 in ATTR_RE.findall(attrs)}
+        url=a.get("src") or a.get("href") or a.get("data") or a.get("action") or ""
+        if url: out.append({"tag":tag.lower(),"url":url,"integrity":a.get("integrity",""),"rel":a.get("rel","")})
+    return out
+ACTIVE_TAGS={"script","iframe","link","form","object","embed"}
 def check_mixed(ctx):
-    if ctx.url.startswith("https") and re.search(r'(?:src|href)="http://',ctx.body or ""):
-        return [F("mixed-content","Mixed content on HTTPS page","medium","mixed-content",ctx,"http:// resource on https page","Serve all resources over HTTPS.")]
-    return []
+    if not ctx.url.startswith("https"): return []
+    out=[]; seen=set()
+    for r in _resources(ctx):
+        url=r.get("url","")
+        if url.lower().startswith("http://") and url not in seen:
+            seen.add(url); active=r.get("tag") in ACTIVE_TAGS
+            out.append(F("mixed-content",
+                         f"Mixed content ({'active' if active else 'passive'}) on HTTPS page",
+                         "high" if active else "medium","mixed-content",ctx,
+                         f"{r.get('tag')}: {url[:160]}","Serve all resources over HTTPS (or remove them)."))
+            if len(out)>=10: break
+    return out
+def check_sri(ctx):
+    page=urlparse(ctx.url); out=[]; seen=set()
+    for r in _resources(ctx):
+        tag=r.get("tag"); url=r.get("url","")
+        if tag=="link" and "stylesheet" not in (r.get("rel") or "").lower(): continue
+        if tag not in ("script","link"): continue
+        u=urlparse(page.scheme+":"+url if url.startswith("//") else url)
+        if not u.netloc or u.netloc.lower()==page.netloc.lower() or url in seen: continue
+        seen.add(url); integ=(r.get("integrity") or "").strip()
+        if not integ:
+            out.append(F("sri-missing","Cross-origin resource without SRI","low","sri",ctx,
+                         f"{tag}: {url[:160]}",
+                         'Add integrity="sha384-..." and crossorigin to cross-origin scripts/styles, or self-host them.'))
+        elif not re.match(r"sha(256|384|512)-[A-Za-z0-9+/=]+",integ):
+            out.append(F("sri-malformed","Malformed SRI integrity attribute","low","sri",ctx,
+                         f"{tag}: {url[:160]} integrity={integ[:60]}",
+                         "Use a valid sha256/sha384/sha512 integrity hash matching the resource."))
+        if len(out)>=10: break
+    return out
+def parse_security_txt(text):
+    fields={}
+    for line in (text or "").splitlines():
+        line=line.strip()
+        if not line or line.startswith("#") or ":" not in line: continue
+        k,v=line.split(":",1); fields.setdefault(k.strip().lower(),[]).append(v.strip())
+    return fields
+def check_security_txt(ctx):
+    info=getattr(ctx,"security_txt",None)
+    if info is None: return []  # not fetched (offline/unit contexts)
+    if not info.get("found"):
+        return [F("security-txt-missing","security.txt missing","info","security-txt",ctx,
+                  "/.well-known/security.txt not found",
+                  "Publish /.well-known/security.txt (RFC 9116) with Contact and Expires fields.")]
+    fields=parse_security_txt(info.get("body","")); out=[]
+    if not fields.get("contact"):
+        out.append(F("security-txt-no-contact","security.txt without Contact","low","security-txt",ctx,
+                     "No Contact field","Add a Contact field (mailto: or https:) to security.txt."))
+    exp=(fields.get("expires") or [""])[0]
+    if not exp:
+        out.append(F("security-txt-no-expires","security.txt without Expires","info","security-txt",ctx,
+                     "No Expires field","Add an Expires field (RFC 9116) and renew before it lapses."))
+    else:
+        try:
+            when=datetime.fromisoformat(exp.replace("Z","+00:00"))
+            if when.tzinfo is None: when=when.replace(tzinfo=timezone.utc)
+        except ValueError:
+            out.append(F("security-txt-bad-expires","security.txt Expires unparseable","info","security-txt",ctx,
+                         exp[:80],"Use an ISO 8601 Expires timestamp, e.g. 2027-01-01T00:00:00.000Z."))
+        else:
+            if when<datetime.now(timezone.utc):
+                out.append(F("security-txt-expired","security.txt expired","low","security-txt",ctx,
+                             f"Expires: {exp[:80]}","Renew security.txt and set a future Expires date."))
+    return out
+SENSITIVE_PATH=re.compile(r"(admin|backup|config|\.env|\.git|private|internal|staging|phpinfo|\.sql|database|db[-_/]|wp-admin|server-status|debug|secret|credential)",re.I)
+def parse_robots(text):
+    paths=[]
+    for line in (text or "").splitlines():
+        line=line.split("#",1)[0].strip()
+        m=re.match(r"(?i)disallow\s*:\s*(\S+)",line)
+        if m and m.group(1) not in ("/",""): paths.append(m.group(1))
+    return paths
+def check_robots(ctx):
+    info=getattr(ctx,"robots",None)
+    if not info or not info.get("found"): return []
+    sensitive=sorted({p for p in parse_robots(info.get("body","")) if SENSITIVE_PATH.search(p)})
+    if not sensitive: return []
+    shown=", ".join(sensitive[:10])+(f" (+{len(sensitive)-10} more)" if len(sensitive)>10 else "")
+    return [F("robots-sensitive-paths","Sensitive paths disclosed in robots.txt","low","robots",ctx,shown,
+              "robots.txt is public, not access control: ensure these paths require authentication/authorization, and avoid listing truly sensitive paths.")]
