@@ -13,3 +13,7 @@ license={text="MIT"}
 apex="apex.cli:main"
 [tool.setuptools.packages.find]
 include=["apex*"]
+
+[project.urls]
+Homepage = "https://github.com/mosab7x987/apex"
+Repository = "https://github.com/mosab7x987/apex"
