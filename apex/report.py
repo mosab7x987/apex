@@ -1,6 +1,6 @@
 import html,json
 from collections import Counter
-from .models import score,grade
+from .models import score,grade,SCHEMA_VERSION
 SEV_ORDER=("critical","high","medium","low","info")
 DEFAULT_FIX="Review manually and remediate per vendor guidance."
 def _groups(findings):
@@ -12,7 +12,7 @@ def summary(target,findings,chains,tech=None,tech_details=None,pages=None,endpoi
     for f in ordered:
         d=f.to_dict(); d["recommendation"]=d.get("recommendation") or DEFAULT_FIX; dicts.append(d)
     groups=_groups(dicts)
-    return {"target":target,"score":s,"grade":grade(s),"tech":tech or [],
+    return {"schema_version":SCHEMA_VERSION,"target":target,"score":s,"grade":grade(s),"tech":tech or [],
             "tech_details":tech_details or [],"pages":pages or [],
             "endpoints":endpoints or [],"crawl":crawl or {},
             "counts":{k:len(v) for k,v in groups.items() if v},
@@ -74,22 +74,93 @@ def terminal(data):
             lines.append(f"{'':11}fix: {f.get('recommendation') or DEFAULT_FIX}")
     for c in data["chains"]: lines.append(f"[CHAIN {c['priority']}] {c['name']}")
     return "\n".join(lines)
-def to_json(data): return json.dumps(data,indent=2)
+def to_json(data):
+    """JSON report. schema_version is always present (reports re-emitted
+    from an older file gain the current one; the shape is unchanged apart
+    from that field)."""
+    if isinstance(data,dict) and "schema_version" not in data:
+        data={"schema_version":SCHEMA_VERSION,**data}
+    return json.dumps(data,indent=2)
+# Static inline script: no report data is interpolated into it, so finding
+# text can never break out of the script block. Filtering is client-side
+# only; the file needs no network and loads no external resources.
+_HTML_JS="""<script>
+(function(){
+  var sev="all",q="";
+  var rows=document.querySelectorAll("tr.finding");
+  var sections=document.querySelectorAll("section.sev");
+  var count=document.getElementById("visible-count");
+  function apply(){
+    var shown=0;
+    rows.forEach(function(r){
+      var ok=(sev==="all"||r.getAttribute("data-severity")===sev)
+        &&(!q||r.textContent.toLowerCase().indexOf(q)!==-1);
+      r.style.display=ok?"":"none"; if(ok)shown++;
+    });
+    sections.forEach(function(s){
+      var any=false;
+      s.querySelectorAll("tr.finding").forEach(function(r){
+        if(r.style.display!=="none")any=true;});
+      s.style.display=any?"":"none";});
+    count.textContent=shown+" of "+rows.length+" findings shown";
+  }
+  document.querySelectorAll("button[data-filter]").forEach(function(b){
+    b.addEventListener("click",function(){
+      sev=b.getAttribute("data-filter");
+      document.querySelectorAll("button[data-filter]").forEach(function(x){
+        x.classList.toggle("active",x===b);});
+      apply();});});
+  document.getElementById("search").addEventListener("input",function(e){
+    q=e.target.value.trim().toLowerCase(); apply();});
+  apply();
+})();
+</script>"""
 def to_html(data):
-    counts=Counter(f["severity"] for f in data["findings"]); mx=max(counts.values(),default=1)
+    """Standalone interactive HTML report (v1.5.0): inline CSS/JS only, no
+    external resources. Severity filter buttons + text search filter the
+    finding rows client-side. Every interpolated value is HTML-escaped and
+    evidence/titles are sanitized (cookies, tokens, sensitive query values
+    redacted); the CLI additionally scrubs auth secrets before writing."""
+    esc=lambda v: html.escape(_sanitize(str(v if v is not None else "")),quote=True)
+    findings=data.get("findings",[])
+    counts=Counter(f.get("severity") for f in findings); mx=max(counts.values(),default=1)
     bars="".join(f'<div>{s} <span class="bar" style="width:{int(300*counts.get(s,0)/mx)}px"></span> {counts.get(s,0)}</div>' for s in SEV_ORDER)
-    groups=data.get("by_severity") or _groups(data.get("findings",[]))
+    buttons='<button type="button" data-filter="all" class="active">All (%d)</button>'%len(findings)
+    buttons+="".join(f'<button type="button" data-filter="{s}">{s} ({counts.get(s,0)})</button>'
+                     for s in SEV_ORDER if counts.get(s))
+    groups=data.get("by_severity") or _groups(findings)
     sections=""
     for sev in SEV_ORDER:
         group=groups.get(sev) or []
         if not group: continue
-        rows="".join(f"<tr><td>{html.escape(f['module'])}</td><td>{html.escape(f['title'])}</td><td>{html.escape(f['evidence'])}</td><td>{html.escape(f.get('recommendation') or DEFAULT_FIX)}</td></tr>" for f in group)
-        sections+=f"<h3>{sev.upper()} ({len(group)})</h3><table><tr><th>Module</th><th>Title</th><th>Evidence</th><th>Recommendation</th></tr>{rows}</table>"
-    chains="".join(f"<li><b>{html.escape(c['name'])}</b> ({c['priority']}/100) — {html.escape(c['impact'])}</li>" for c in data["chains"])
-    return f"""<!doctype html><html><head><meta charset=utf-8><title>APEX report</title><style>
-body{{background:#0b1020;color:#e5e7eb;font-family:Arial;margin:40px}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #334155;padding:8px}}
-.bar{{display:inline-block;height:14px;background:#f43f5e;vertical-align:middle}}h1{{color:#5eead4}}</style></head><body>
-<h1>🛡️ APEX Report</h1><p>Target: {html.escape(data['target'])} · Score: {data['score']}/100 · Grade: {data['grade']} · Tech: {html.escape(', '.join(data['tech']))}</p>
+        rows="".join(
+            f'<tr class="finding" data-severity="{sev}">'
+            f"<td>{esc(f.get('module',''))}</td><td>{esc(f.get('title',''))}</td>"
+            f"<td>{esc(f.get('evidence',''))}</td>"
+            f"<td>{esc(f.get('recommendation') or DEFAULT_FIX)}</td></tr>"
+            for f in group)
+        sections+=(f'<section class="sev" data-severity="{sev}">'
+                   f"<h3>{sev.upper()} ({len(group)})</h3>"
+                   f"<table><tr><th>Module</th><th>Title</th><th>Evidence</th>"
+                   f"<th>Recommendation</th></tr>{rows}</table></section>")
+    chains="".join(f"<li><b>{esc(c.get('name',''))}</b> ({esc(c.get('priority',''))}/100) — {esc(c.get('impact',''))}</li>"
+                   for c in data.get("chains",[]))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APEX report</title><style>
+body{{background:#0b1020;color:#e5e7eb;font-family:Arial,Helvetica,sans-serif;margin:40px}}
+table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #334155;padding:8px;text-align:left;vertical-align:top}}
+.bar{{display:inline-block;height:14px;background:#f43f5e;vertical-align:middle}}h1{{color:#5eead4}}
+.controls{{margin:16px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}}
+button{{background:#1e293b;color:#e5e7eb;border:1px solid #475569;border-radius:6px;padding:6px 12px;cursor:pointer}}
+button.active{{background:#0f766e;border-color:#5eead4}}
+input[type=search]{{background:#1e293b;color:#e5e7eb;border:1px solid #475569;border-radius:6px;padding:6px 10px;min-width:240px}}
+</style></head><body>
+<h1>🛡️ APEX Report</h1><p>Target: {esc(data.get('target',''))} · Score: {esc(data.get('score',''))}/100 · Grade: {esc(data.get('grade',''))} · Tech: {esc(', '.join(data.get('tech') or []))} · Schema: {esc(data.get('schema_version',SCHEMA_VERSION))}</p>
 <h2>Severity</h2>{bars}<h2>Attack chains</h2><ul>{chains or '<li>None</li>'}</ul>
-<h2>Findings by severity</h2>{sections or '<p>None</p>'}
-<p>Authorized testing only.</p></body></html>"""
+<h2>Findings by severity</h2>
+<div class="controls">{buttons}<input type="search" id="search" placeholder="Search findings…" aria-label="Search findings"><span id="visible-count"></span></div>
+{sections or '<p>None</p>'}
+<p>Authorized testing only.</p>
+{_HTML_JS}
+</body></html>"""

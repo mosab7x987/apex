@@ -269,7 +269,7 @@ def test_sarif_structure_and_sanitization():
     doc=json.loads(to_sarif(summary("https://x.example/?api_key=shouldnotleak",fs,[])))
     assert doc["version"]=="2.1.0" and doc["$schema"].endswith("sarif-2.1.0.json")
     run=doc["runs"][0]
-    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.4.0"
+    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.5.0"
     assert len(run["tool"]["driver"]["rules"])==2 and len(run["results"])==2
     assert run["results"][0]["level"]=="error" and run["results"][1]["level"]=="note"
     blob=json.dumps(doc)
@@ -572,9 +572,9 @@ def test_sitemap_seeds_respect_scope():
         srv.shutdown()
     assert c.crawl["sitemap_urls"]==1 and c.crawl["exclude"]==["/admin/*"]
     assert not any("admin" in h for h in hits)
-def test_version_140():
+def test_version_150():
     import apex
-    assert apex.__version__=="1.4.0"
+    assert apex.__version__=="1.5.0"
 def test_cli_scan_auth_env_cookie_precedence_and_exclude(tmp_path):
     import contextlib,io,json,os,apex.cli as cli
     secret="env-SECRETVALUE-555111"
@@ -599,3 +599,236 @@ def test_cli_scan_auth_env_cookie_precedence_and_exclude(tmp_path):
     assert root.get("Authorization")=="Bearer "+secret
     assert "cli-SECRETVALUE-222" in root.get("Cookie","")  # explicit --cookie wins
     assert not any(path=="/private" for path,h in seen)  # scope honored via CLI
+
+# --- v1.5.0 parallel checks/crawl, custom rules, TOML config, schema, HTML ---
+def test_parallel_checks_deterministic_and_bounded():
+    import threading,time
+    seq=[(f.id,f.title) for f in run_checks(demo_context(),max_workers=1)]
+    par=[(f.id,f.title) for f in run_checks(demo_context(),max_workers=8)]
+    assert seq==par and len(seq)>=15  # identical order and content
+    active=[0]; peak=[0]; lock=threading.Lock()
+    def make(i):
+        def check(c):
+            with lock:
+                active[0]+=1; peak[0]=max(peak[0],active[0])
+            time.sleep(0.05)
+            with lock: active[0]-=1
+            return [Finding(f"extra-{i}","t","info","x",c.url)]
+        return check
+    out=run_checks(ctx(),max_workers=2,extra=[make(i) for i in range(6)])
+    assert peak[0]==2  # bounded by max_workers, and actually parallel
+    assert [f.id for f in out if f.id.startswith("extra-")]==[f"extra-{i}" for i in range(6)]
+    for bad in (0,65,-1,"8",True):
+        try:
+            run_checks(ctx(),max_workers=bad); assert False
+        except ValueError:
+            pass
+def test_parallel_crawl_order_scope_delay_and_cookie_stripping():
+    import threading,time
+    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+    from apex.recon import crawl
+    routes={"/":(200,'<a href="/a">a</a><a href="/b">b</a><a href="/c">c</a>'
+                     '<a href="/d">d</a><a href="/admin/x">x</a>'),
+            "/a":(200,"A"),"/b":(200,"B"),"/c":(200,"C"),"/admin/x":(200,"no")}
+    srv,hits=_local_server(routes)
+    try:
+        base=f"http://127.0.0.1:{srv.server_address[1]}"
+        routes["/d"]=(200,"D")
+        seq=[p["url"].replace(base,"") for p in crawl(
+            base+"/",timeout=5,max_pages=10,max_depth=1,exclude=["/admin/*"])]
+        par=[p["url"].replace(base,"") for p in crawl(
+            base+"/",timeout=5,max_pages=10,max_depth=1,exclude=["/admin/*"],max_workers=4)]
+        assert seq==par==["/","/a","/b","/c","/d"]
+        assert not any("admin" in h for h in hits)
+        start=time.monotonic()
+        crawl(base+"/",timeout=5,max_pages=10,max_depth=1,exclude=["/admin/*"],
+              max_workers=4,delay=0.05)
+        # 5 request starts spaced 0.05s despite parallel fetching.
+        assert time.monotonic()-start>=0.15
+    finally:
+        srv.shutdown()
+def test_parallel_crawl_strips_cookie_on_cross_origin_redirect():
+    import threading
+    from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+    from apex.recon import crawl
+    seen=[]
+    def handler(routes,redirects):
+        class H(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def do_GET(self):
+                seen.append((self.server.server_address[1],self.path,dict(self.headers)))
+                if self.path in redirects:
+                    self.send_response(302)
+                    self.send_header("Location",redirects[self.path])
+                    self.send_header("Content-Length","0"); self.end_headers(); return
+                status,body=routes.get(self.path,(404,"nope"))
+                data=body.encode(); self.send_response(status)
+                self.send_header("Content-Length",str(len(data))); self.end_headers()
+                self.wfile.write(data)
+        return H
+    srv_b=ThreadingHTTPServer(("127.0.0.1",0),handler({"/landing":(200,"ok")},{}))
+    threading.Thread(target=srv_b.serve_forever,daemon=True).start()
+    target=f"http://127.0.0.1:{srv_b.server_address[1]}/landing"
+    links="".join(f'<a href="/r{i}">r</a>' for i in range(3))
+    srv_a=ThreadingHTTPServer(("127.0.0.1",0),handler(
+        {"/":(200,links)},{f"/r{i}":target for i in range(3)}))
+    threading.Thread(target=srv_a.serve_forever,daemon=True).start()
+    try:
+        base=f"http://127.0.0.1:{srv_a.server_address[1]}"
+        pages=crawl(base+"/",timeout=5,cookie="session=TOPSECRETVALUE",
+                    max_pages=10,max_depth=1,max_workers=4)
+        assert len(pages)==4
+    finally:
+        srv_a.shutdown(); srv_b.shutdown()
+    on_a=[h for port,path,h in seen if port==srv_a.server_address[1]]
+    on_b=[h for port,path,h in seen if port==srv_b.server_address[1]]
+    assert on_a and all("TOPSECRETVALUE" in h.get("Cookie","") for h in on_a)
+    assert len(on_b)==3 and all("Cookie" not in h for h in on_b)  # stripped
+def _rules_data():
+    return {"rules":[
+        {"id":"debug-flag","title":"Debug on","severity":"medium",
+         "recommendation":"Turn it off.",
+         "match":{"type":"content","pattern":"DEBUG\\s*=\\s*true","ignore_case":True}},
+        {"id":"legacy","title":"Legacy banner","severity":"low",
+         "recommendation":"Upgrade.",
+         "match":{"type":"header","name":"Server","pattern":"Apache/2\\.2"}},
+        {"id":"no-x-robots","title":"X-Robots missing","severity":"info",
+         "recommendation":"Consider it.",
+         "match":{"type":"header_missing","name":"X-Robots-Tag"}}]}
+def test_custom_rules_match_and_redact():
+    from apex.rules import validate_rules,check_custom_rules
+    rules=validate_rules(_rules_data())
+    c=ctx(headers={"Server":"Apache/2.2.1"},body="x DEBUG = true; token=shouldnotleak123")
+    out=check_custom_rules(c,rules)
+    assert [f.id for f in out]==["custom/debug-flag","custom/legacy","custom/no-x-robots"]
+    assert all(f.module=="custom-rules" for f in out)
+    assert out[0].severity=="medium" and out[0].recommendation=="Turn it off."
+    assert "DEBUG = true" not in out[0].evidence and "****(len=" in out[0].evidence
+    assert "shouldnotleak123" not in out[0].evidence
+    clean=ctx(headers={"Server":"nginx","X-Robots-Tag":"noindex"},body="hello")
+    assert check_custom_rules(clean,rules)==[]
+    js_only=validate_rules({"rules":[{"id":"in-js","title":"t","severity":"high",
+        "recommendation":"r","match":{"type":"content","pattern":"eval\\(","where":"js"}}]})
+    assert check_custom_rules(ctx(body="eval(x)"),js_only)==[]  # body not searched
+    assert len(check_custom_rules(ctx(js_bodies={"a.js":"eval(x)"}),js_only))==1
+def test_custom_rules_strict_validation():
+    import copy
+    from apex.rules import validate_rules,RulesError
+    def bad(mutate):
+        data=copy.deepcopy(_rules_data()); mutate(data)
+        try:
+            validate_rules(data); assert False
+        except RulesError:
+            pass
+    bad(lambda d: d.update(extra=1))
+    bad(lambda d: d["rules"][0].update(command="rm -rf /"))  # no code fields
+    bad(lambda d: d["rules"][0].pop("recommendation"))
+    bad(lambda d: d["rules"][0].update(severity="urgent"))
+    bad(lambda d: d["rules"][1].update(id="debug-flag"))  # duplicate
+    bad(lambda d: d["rules"][0].update(id="Bad ID!"))
+    bad(lambda d: d["rules"][0]["match"].update(pattern="(["))
+    bad(lambda d: d["rules"][0]["match"].update(pattern="(\\w+)+$"))  # nested quantifier
+    bad(lambda d: d["rules"][0]["match"].update(type="xpath"))
+    bad(lambda d: d["rules"][0]["match"].update(where="cookies"))
+    bad(lambda d: d["rules"][2]["match"].update(pattern="x"))  # not allowed here
+    bad(lambda d: d["rules"][1]["match"].update(name="Bad Header"))
+    bad(lambda d: d.update(rules=[]))
+def test_custom_rules_merge_reports_sarif_and_gate(tmp_path):
+    import json,apex.cli as cli
+    from apex.report import summary,to_sarif,gate_failed
+    from apex.rules import validate_rules,check_custom_rules
+    findings=check_custom_rules(ctx(body="DEBUG=true"),validate_rules(_rules_data()))
+    data=summary("https://x.example/",findings,[])
+    assert data["counts"]=={"medium":1,"info":1}
+    assert gate_failed(data,"medium") and not gate_failed(data,"high")
+    doc=json.loads(to_sarif(data))
+    assert {r["ruleId"] for r in doc["runs"][0]["results"]}=={"custom/debug-flag","custom/no-x-robots"}
+    # End to end via CLI demo: custom finding lands in JSON + SARIF.
+    rules_path=tmp_path/"rules.json"
+    rules_path.write_text(json.dumps({"rules":[{"id":"demobank","title":"DemoBank marker",
+        "severity":"high","recommendation":"n/a",
+        "match":{"type":"content","pattern":"DemoBank","where":"body"}}]}))
+    json_path,sarif_path=tmp_path/"r.json",tmp_path/"r.sarif"
+    assert cli.main(["demo","--rules",str(rules_path),"--json",str(json_path),
+                     "--sarif",str(sarif_path),"--fail-on","high"])==1
+    report=json.loads(json_path.read_text())
+    assert any(f["id"]=="custom/demobank" for f in report["findings"])
+    assert "custom/demobank" in sarif_path.read_text()
+def test_rules_and_concurrency_cli_errors(tmp_path):
+    import contextlib,io,apex.cli as cli
+    stderr=io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        assert cli.main(["demo","--concurrency","0"])==2
+        assert cli.main(["demo","--concurrency","999"])==2
+        assert cli.main(["demo","--rules",str(tmp_path/"missing.json")])==2
+        bad=tmp_path/"bad.json"; bad.write_text("{not json")
+        assert cli.main(["demo","--rules",str(bad)])==2
+        assert cli.main(["report","x.json","--rules",str(bad)])==2
+        assert cli.main(["scan","https://x.example/","--concurrency","4"])==2  # auth guard
+def test_config_parse_and_strict_validation():
+    from apex.config import parse_config_text,_parse_toml_subset,ConfigError
+    cfg=parse_config_text('concurrency = 4\ndelay = 0.5\nfail_on = "high"\n'
+                          'exclude = ["/admin/*", "*/logout*"] # comment\nai = true\n')
+    assert cfg=={"concurrency":4,"delay":0.5,"fail_on":"high",
+                 "exclude":["/admin/*","*/logout*"],"ai":True}
+    # The Python 3.10 fallback parser accepts the same documented subset.
+    assert _parse_toml_subset('threads = 3\njson = "a#b.json"\ninclude = []\n')=={
+        "threads":3,"json":"a#b.json","include":[]}
+    for text in ('unknown_key = 1\n','cookie = "session=x"\n',
+                 'i_am_authorized = true\n','auth_profile = "a.json"\n',
+                 'threads = "many"\n','ai = 1\n','concurrency = 0\n',
+                 'concurrency = 65\n','delay = 61\n','fail_on = "urgent"\n',
+                 'exclude = "/admin/*"\n','[apex]\nthreads = 2\n',
+                 'threads = 2\nthreads = 3\n'):
+        try:
+            parse_config_text(text); assert False, text
+        except ConfigError:
+            pass
+    try:
+        _parse_toml_subset("[apex]\nthreads = 2\n"); assert False
+    except ConfigError:
+        pass
+def test_config_cli_override_and_shared_defaults(tmp_path):
+    import contextlib,io,json,apex.cli as cli
+    cfg=tmp_path/"apex.toml"
+    from_config=tmp_path/"from-config.json"; from_cli=tmp_path/"from-cli.json"
+    cfg.write_text(f'json = "{from_config}"\nfail_on = "info"\ndelay = 5\nconcurrency = 1\n')
+    # Config supplies json + fail_on; scan-only delay is ignored by demo.
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli.main(["demo","--config",str(cfg)])==1  # fail_on=info from config
+    assert json.loads(from_config.read_text())["schema_version"]=="1.0"
+    # CLI --json overrides the config path; CLI --fail-on overrides too.
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli.main(["demo","--config",str(cfg),"--json",str(from_cli),
+                         "--fail-on","critical"])==1  # demo has criticals
+    assert from_cli.exists()
+    # Secrets/authorization in config are rejected; auth guard intact.
+    bad=tmp_path/"bad.toml"; bad.write_text("i_am_authorized = true\n")
+    stderr=io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        assert cli.main(["demo","--config",str(bad)])==2
+        assert cli.main(["scan","https://x.example/","--config",str(cfg)])==2
+        assert cli.main(["demo","--config",str(tmp_path/"missing.toml")])==2
+def test_schema_version_in_json_outputs():
+    import json
+    from apex.report import summary,to_json
+    from apex.models import SCHEMA_VERSION
+    data=summary("https://x.example/",[],[])
+    assert data["schema_version"]==SCHEMA_VERSION=="1.0"
+    assert json.loads(to_json(data))["schema_version"]=="1.0"
+    # Re-emitting an older report (no field) gains the current version.
+    assert json.loads(to_json({"target":"u","findings":[]}))["schema_version"]=="1.0"
+def test_html_interactive_standalone_and_escaped():
+    from apex.report import summary,to_html
+    fs=[Finding("x","<script>alert(1)</script>","critical","m","u",
+                "Cookie: session=topsecretvalue","fix <b>now</b>"),
+        Finding("y","Low one","low","m","u","ev","fix low")]
+    page=to_html(summary("https://x.example/?token=abc123secret",fs,[]))
+    assert "<script>alert(1)</script>" not in page and "&lt;script&gt;" in page
+    assert "topsecretvalue" not in page and "abc123secret" not in page
+    assert 'data-filter="all"' in page and 'data-filter="critical"' in page
+    assert 'data-filter="low"' in page and 'id="search"' in page
+    assert 'data-severity="critical"' in page and "CRITICAL (1)" in page
+    assert "<script>" in page  # inline filter script
+    assert 'src="http' not in page and "href=\"http" not in page and "<link" not in page
+    assert "fix low" in page

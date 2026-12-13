@@ -3,7 +3,7 @@ requires=["setuptools>=61"]
 build-backend="setuptools.build_meta"
 [project]
 name="apex-hunter"
-version="1.4.0"
+version="1.5.0"
 description="APEX: assisted security-audit tool for authorized bug bounty and pentest work"
 readme="README.md"
 requires-python=">=3.10"

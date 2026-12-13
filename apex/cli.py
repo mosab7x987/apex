@@ -7,6 +7,9 @@ from .poc import hackerone_report,csrf_poc,chain_report
 from .agent import plan,ai_plan
 from .auth import load_auth_profile,AuthProfileError,redact_secrets,scrub
 from .diff import diff_reports,diff_terminal,diff_has_new,DiffError
+from .modules import validate_concurrency,DEFAULT_CONCURRENCY
+from .rules import load_rules,rule_check,RulesError
+from .config import load_config,ConfigError,SCHEMA as CONFIG_SCHEMA
 
 class CliError(Exception):
     """User-facing input error (exit 2). Messages must be secret-free."""
@@ -97,26 +100,70 @@ def require_auth(args):
     if not args.i_am_authorized:
         print("Refusing: real targets require --i-am-authorized (only test systems you own or are authorized to test).",file=sys.stderr); return False
     return True
+# Options that may come from a --config TOML file. Their argparse default
+# is None so an explicitly-given CLI value can be told apart from "unset"
+# and always wins over the config file (v1.5.0).
+_DEFAULTS={"threads":10,"concurrency":DEFAULT_CONCURRENCY,"timeout":10,
+           "delay":0.0,"crawl_depth":1,"max_pages":20,"include":[],"exclude":[],
+           "ai":False,"no_sitemap":False}
+def _apply_config(args):
+    """Merge --config values under CLI values, then fill defaults.
+    Records args._cli_set (options given on the command line) so that
+    per-command applicability errors fire for CLI misuse, while a shared
+    config file's scan-only keys are simply ignored by demo/report/recon."""
+    args._cli_set={k for k in CONFIG_SCHEMA if getattr(args,k,None) is not None}
+    if getattr(args,"config",None):
+        try:
+            config=load_config(args.config)
+        except ConfigError as e:
+            raise CliError(str(e))
+        for key,value in config.items():
+            if key not in args._cli_set:
+                setattr(args,key,value)
+    for key,default in _DEFAULTS.items():
+        if getattr(args,key,None) is None:
+            setattr(args,key,list(default) if isinstance(default,list) else default)
 def _validate(args):
-    """Validate v1.4 options before any network traffic. Raises CliError."""
+    """Validate options (config merged) before any network traffic.
+    Raises CliError. Rules/config files are loaded here too, so a bad
+    file fails fast with exit 2 and no requests are sent."""
     from .recon import validate_delay,compile_scope
+    _apply_config(args)
     try:
+        args.concurrency=validate_concurrency(args.concurrency)
         args.delay=validate_delay(args.delay)
         args.include,args.exclude=compile_scope(args.include,args.exclude)
     except ValueError as e:
         raise CliError(str(e))
+    for name,low,high in (("threads",1,64),("timeout",1,300),
+                          ("crawl_depth",0,3),("max_pages",1,100)):
+        value=getattr(args,name)
+        if isinstance(value,bool) or not isinstance(value,int) or not low<=value<=high:
+            raise CliError(f"--{name.replace('_','-')} must be between {low} and {high}")
+    cli=args._cli_set
+    if args.cmd=="recon" and (args.auth_profile or args.auth_env or args.diff
+                                or "include" in cli or "exclude" in cli):
+        raise CliError("--auth-profile/--auth-env/--diff/--include/--exclude apply to scan, not recon")
+    if args.cmd in ("demo","report") and (args.auth_profile or args.auth_env
+                                           or "include" in cli or "exclude" in cli
+                                           or "delay" in cli):
+        raise CliError("--auth-profile/--auth-env/--include/--exclude/--delay apply to scan/recon, not demo/report")
+    if args.cmd in ("recon","report") and "rules" in cli:
+        raise CliError("--rules applies to scan/demo, not recon/report")
     args._auth=None
     if args.cmd=="scan" and (args.auth_profile or args.auth_env):
         try:
             args._auth=load_auth_profile(args.auth_profile,use_env=args.auth_env)
         except AuthProfileError as e:
             raise CliError(str(e))
-    if args.cmd=="recon" and (args.auth_profile or args.auth_env or args.diff
-                                or args.include or args.exclude):
-        raise CliError("--auth-profile/--auth-env/--diff/--include/--exclude apply to scan, not recon")
-    if args.cmd in ("demo","report") and (args.auth_profile or args.auth_env
-                                           or args.include or args.exclude or args.delay):
-        raise CliError("--auth-profile/--auth-env/--include/--exclude/--delay apply to scan/recon, not demo/report")
+    args._rules=None
+    if args.cmd in ("scan","demo") and getattr(args,"rules",None):
+        try:
+            args._rules=load_rules(args.rules)
+        except RulesError as e:
+            raise CliError(str(e))
+def _extra_checks(args):
+    return [rule_check(args._rules)] if getattr(args,"_rules",None) else []
 def main(argv=None):
     p=argparse.ArgumentParser(prog="apex",description="APEX authorized security-audit assistant")
     sub=p.add_subparsers(dest="cmd",required=True)
@@ -124,27 +171,33 @@ def main(argv=None):
         s=sub.add_parser(name)
         if name in ("scan","recon","report"): s.add_argument("target")
         s.add_argument("--i-am-authorized",action="store_true");s.add_argument("--json");s.add_argument("--html")
-        s.add_argument("--threads",type=int,default=10);s.add_argument("--timeout",type=int,default=10)
+        s.add_argument("--threads",type=int,default=None,help="worker threads for recon probing and JS/exposed fetches, 1-64 (default 10)")
+        s.add_argument("--concurrency",type=int,default=None,help="max check modules / crawl fetches at once, 1-64 (default 8; 1 = sequential)")
+        s.add_argument("--timeout",type=int,default=None,help="per-request timeout seconds, 1-300 (default 10)")
         s.add_argument("--cookie",help="session cookie (prefer --auth-profile/--auth-env: argv is visible in process lists)")
         s.add_argument("--poc-dir")
-        s.add_argument("--ai",action="store_true",help="opt in to the AI planner (sends findings to the configured external API)")
+        s.add_argument("--ai",action="store_true",default=None,help="opt in to the AI planner (sends findings to the configured external API)")
         s.add_argument("--fail-on",choices=SEV_ORDER,help="exit 1 when a finding is at or above this severity (CI gate)")
         s.add_argument("--sarif",help="write a SARIF 2.1.0 report to this path")
-        s.add_argument("--crawl-depth",type=int,default=1,help="same-origin crawl depth 0-3 (scan only, default 1)")
-        s.add_argument("--max-pages",type=int,default=20,help="max crawled pages 1-100 (scan only, default 20)")
-        s.add_argument("--no-sitemap",action="store_true",help="do not seed the crawl from sitemap.xml")
+        s.add_argument("--crawl-depth",type=int,default=None,help="same-origin crawl depth 0-3 (scan only, default 1)")
+        s.add_argument("--max-pages",type=int,default=None,help="max crawled pages 1-100 (scan only, default 20)")
+        s.add_argument("--no-sitemap",action="store_true",default=None,help="do not seed the crawl from sitemap.xml")
         s.add_argument("--auth-profile",metavar="PATH",
                        help="local JSON auth profile {cookie|cookies, headers} (scan only; never printed)")
         s.add_argument("--auth-env",action="store_true",
                        help="load auth from APEX_AUTH_COOKIE / APEX_AUTH_HEADERS env vars (scan only)")
         s.add_argument("--diff",metavar="PREVIOUS_JSON",
                        help="compare with a previous APEX JSON report; exit 1 on new findings (CI regression gate)")
-        s.add_argument("--delay",type=float,default=0.0,metavar="SECONDS",
+        s.add_argument("--delay",type=float,default=None,metavar="SECONDS",
                        help="polite delay between request starts, 0-60 (scan/recon)")
-        s.add_argument("--include",action="append",default=[],metavar="GLOB",
+        s.add_argument("--include",action="append",default=None,metavar="GLOB",
                        help="only crawl paths matching this glob, repeatable (scan only)")
-        s.add_argument("--exclude",action="append",default=[],metavar="GLOB",
+        s.add_argument("--exclude",action="append",default=None,metavar="GLOB",
                        help="never crawl paths matching this glob, repeatable; wins over --include (scan only)")
+        s.add_argument("--rules",metavar="PATH",
+                       help="custom check rules JSON file (scan/demo; data only, never executed)")
+        s.add_argument("--config",metavar="PATH",
+                       help="TOML config file with option defaults; CLI options override it")
     args=p.parse_args(argv)
     try:
         return _run(args)
@@ -153,7 +206,7 @@ def main(argv=None):
 def _run(args):
     _validate(args)
     if args.cmd=="demo":
-        ctx=demo_context(); findings=run_checks(ctx)
+        ctx=demo_context(); findings=run_checks(ctx,args.concurrency,_extra_checks(args))
         data=summary(ctx.url,findings,correlate(findings),ctx.tech,ctx.tech_details,ctx.pages,ctx.endpoints,ctx.crawl)
         args.ai=False
         data,diff=prepare(data,args); emit(data,args,diff); return exit_code(data,args,diff)
@@ -164,11 +217,12 @@ def _run(args):
             ctx=build_context(args.target,args.timeout,args.cookie,args.threads,
                               crawl_depth=args.crawl_depth,max_pages=args.max_pages,
                               use_sitemap=not args.no_sitemap,auth=args._auth,
-                              delay=args.delay,include=args.include,exclude=args.exclude)
+                              delay=args.delay,include=args.include,exclude=args.exclude,
+                              concurrency=args.concurrency)
         except Exception as e:
             print("Error: scan failed:",redact_secrets(str(e),_secrets(args)),file=sys.stderr)
             return 1
-        findings=run_checks(ctx)
+        findings=run_checks(ctx,args.concurrency,_extra_checks(args))
         data=summary(ctx.url,findings,correlate(findings),ctx.tech,ctx.tech_details,ctx.pages,ctx.endpoints,ctx.crawl)
         data,diff=prepare(data,args); emit(data,args,diff); return exit_code(data,args,diff)
     if args.cmd=="recon":

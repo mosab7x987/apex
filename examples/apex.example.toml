@@ -1,0 +1,24 @@
+# APEX config example (v1.5.0). Use explicitly:  apex scan <url> --config apex.toml
+# Command-line options always override these values. Only the keys below
+# are allowed; unknown keys, wrong types and out-of-range values are errors.
+# Secrets and authorization never belong here: cookie / auth_profile /
+# auth_env / i_am_authorized / target are rejected on purpose.
+
+threads = 10          # recon probing + JS/exposed fetches (1-64)
+concurrency = 8       # check modules + crawl fetches at once (1-64; 1 = sequential)
+timeout = 10          # per-request timeout seconds (1-300)
+delay = 0.5           # polite spacing between request starts, seconds (0-60)
+crawl_depth = 1       # same-origin crawl depth (0-3)
+max_pages = 20        # max crawled pages (1-100)
+no_sitemap = false    # do not seed the crawl from sitemap.xml
+fail_on = "high"      # CI gate: critical|high|medium|low|info
+ai = false            # opt in to the AI planner (still never used by demo)
+include = []          # crawl path globs, e.g. ["/app/*"]
+exclude = ["*/logout*"]  # crawl path globs; wins over include
+rules = "rules.json"  # custom check rules JSON (scan/demo)
+
+# Output paths can also be defaulted here (CLI wins):
+# json = "report.json"
+# html = "report.html"
+# sarif = "report.sarif"
+# poc_dir = "pocs"

@@ -2,8 +2,9 @@ import fnmatch,json,re,socket,ssl,threading,time,urllib.request,urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from datetime import datetime,timezone
-from .models import TargetContext
-UA={"User-Agent":"APEX/1.4 authorized-security-audit"}
+from . import __version__
+from .models import TargetContext,SCHEMA_VERSION
+UA={"User-Agent":f"APEX/{__version__} authorized-security-audit"}
 MAX_DELAY=60.0
 def validate_delay(delay):
     delay=float(delay or 0)
@@ -174,12 +175,18 @@ def fetch_sitemap_urls(start_url,timeout=10,cookie=None,max_sitemaps=3,auth=None
             if n and same_origin(n,start_url) and n not in seen: queue.append(n)
     return out
 def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=None,fetch_fn=None,
-          auth=None,gate=None,include=None,exclude=None,stats=None,delay=0):
+          auth=None,gate=None,include=None,exclude=None,stats=None,delay=0,max_workers=1):
     """Bounded same-origin BFS crawl. External links are never followed;
     credentials travel only through fetch(), whose redirect handler strips
     them on cross-origin redirects. Include/exclude path globs filter seeds
     and discovered links (the start URL itself is always fetched: the user
-    named it explicitly). Returns page records with parsed HTML."""
+    named it explicitly). Returns page records with parsed HTML.
+
+    With max_workers > 1 (v1.5.0) the front of the BFS queue is fetched
+    concurrently in batches; results are processed in queue order, so page
+    order, scope filtering and the max_pages cap match a sequential crawl.
+    Every fetch still passes the shared DelayGate (request starts stay
+    spaced by --delay) and fetch()'s cross-origin credential stripping."""
     include,exclude=compile_scope(include,exclude)
     if gate is None and delay: gate=DelayGate(delay)
     if fetch_fn is None:
@@ -194,24 +201,35 @@ def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=No
         if n and same_origin(n,start) and _crawlable(n) and n not in queued:
             if in_scope(n,include,exclude): queue.append((n,0)); queued.add(n)
             else: skipped+=1
+    workers=max(1,min(int(max_workers or 1),64))
     pages=[]
     while queue and len(pages)<max_pages:
-        url,depth=queue.pop(0)
-        try: status,headers,body=fetch_fn(url,timeout,cookie)
-        except Exception: continue
-        links,scripts,forms=parse_html(body)
-        page={"url":url,"status":status,"depth":depth,"headers":headers,"body":body,
-              "links":[urllib.parse.urljoin(url,l) for l in links],
-              "scripts":[urllib.parse.urljoin(url,s) for s in scripts],
-              "forms":forms,"resources":[{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]}
-        pages.append(page)
-        if depth>=max_depth: continue
-        for link in page["links"]:
-            n=normalize_url(link,url)
-            if n and same_origin(n,start) and _crawlable(n) and n not in queued:
-                if in_scope(n,include,exclude):
-                    queued.add(n); queue.append((n,depth+1))
-                else: skipped+=1
+        batch=queue[:min(workers,max_pages-len(pages))]
+        del queue[:len(batch)]
+        def fetch_one(item):
+            try: return fetch_fn(item[0],timeout,cookie)
+            except Exception: return None
+        if workers==1 or len(batch)==1:
+            fetched=[fetch_one(item) for item in batch]
+        else:
+            with ThreadPoolExecutor(max_workers=len(batch)) as ex:
+                fetched=list(ex.map(fetch_one,batch))  # queue order preserved
+        for (url,depth),result in zip(batch,fetched):
+            if result is None: continue
+            status,headers,body=result
+            links,scripts,forms=parse_html(body)
+            page={"url":url,"status":status,"depth":depth,"headers":headers,"body":body,
+                  "links":[urllib.parse.urljoin(url,l) for l in links],
+                  "scripts":[urllib.parse.urljoin(url,s) for s in scripts],
+                  "forms":forms,"resources":[{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]}
+            pages.append(page)
+            if depth>=max_depth: continue
+            for link in page["links"]:
+                n=normalize_url(link,url)
+                if n and same_origin(n,start) and _crawlable(n) and n not in queued:
+                    if in_scope(n,include,exclude):
+                        queued.add(n); queue.append((n,depth+1))
+                    else: skipped+=1
     if stats is not None: stats["skipped_scope"]=skipped
     return pages
 ENDPOINT_RE=re.compile(r"""["'`](/(?:api|v\d+|graphql|auth|oauth|admin|internal|private|account|users?|rest|ws|socket)[\w\-./~%:]*)["'`]""")
@@ -272,7 +290,7 @@ def looks_like_exposed(path,body):
     return not is_html
 EXPOSED_PATHS=["/.env","/.git/config","/.git/HEAD","/backup.zip","/phpinfo.php","/server-status","/dump.sql","/.DS_Store","/config.php.bak"]
 def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=20,use_sitemap=True,
-                  auth=None,delay=0,include=None,exclude=None):
+                  auth=None,delay=0,include=None,exclude=None,concurrency=1):
     gate=DelayGate(delay); include,exclude=compile_scope(include,exclude)
     status,headers,body=fetch(url,timeout,cookie,auth=auth,gate=gate)
     links,scripts,forms=parse_html(body)
@@ -288,7 +306,7 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
     ctx.crawl={"depth":max(0,min(int(crawl_depth),3)),"max_pages":max(1,min(int(max_pages),100)),
                "visited":1,"sitemap_urls":0,"delay":gate.delay,
                "include":include,"exclude":exclude,"skipped_scope":0,
-               "authenticated":bool(auth)}
+               "authenticated":bool(auth),"concurrency":max(1,min(int(concurrency or 1),64))}
     if crawl_depth and int(crawl_depth)>0:
         seeds=fetch_sitemap_urls(url,timeout,cookie,auth=auth,gate=gate,include=include,exclude=exclude) if use_sitemap else []
         ctx.crawl["sitemap_urls"]=len(seeds)
@@ -301,7 +319,8 @@ def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=
             return fetch(u,t,c,auth=auth,gate=gate)
         stats={}
         pages=crawl(url,timeout,cookie,max_pages=max_pages,max_depth=crawl_depth,
-                    seed_urls=seeds,fetch_fn=fetch_once,include=include,exclude=exclude,stats=stats)
+                    seed_urls=seeds,fetch_fn=fetch_once,include=include,exclude=exclude,stats=stats,
+                    max_workers=concurrency)
         ctx.crawl["skipped_scope"]=stats.get("skipped_scope",0)
         ctx.pages=[{"url":p["url"],"status":p["status"],"depth":p["depth"]} for p in pages]
         ctx.crawl["visited"]=len(pages)
@@ -408,4 +427,4 @@ def recon(domain,threads=20,timeout=8,delay=0):
     if domain not in subs: subs=[domain]+subs
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         hosts=list(ex.map(lambda h:probe_host(h,timeout,gate),subs[:200]))
-    return {"domain":domain,"subdomains":subs,"hosts":hosts,"live":[h for h in hosts if h.get("live")]}
+    return {"schema_version":SCHEMA_VERSION,"domain":domain,"subdomains":subs,"hosts":hosts,"live":[h for h in hosts if h.get("live")]}

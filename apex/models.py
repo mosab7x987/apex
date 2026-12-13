@@ -1,4 +1,7 @@
 from dataclasses import dataclass, field, asdict
+# Version of the JSON report shape (summary()/recon output), independent of
+# the tool version: bump only when fields are removed or change meaning.
+SCHEMA_VERSION="1.0"
 SEV_W={"critical":25,"high":15,"medium":8,"low":3,"info":1}
 @dataclass
 class Finding:

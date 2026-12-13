@@ -27,7 +27,10 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 | 15 hunting modules (CSRF, secrets, CORS reflection, exposed files, security.txt/robots, SRI, endpoints, tech…) | ✅ |
 | Attack-chain correlation with priority scoring | ✅ |
 | PoC drafts (HTML) + markdown report drafts | ✅ |
-| Dark HTML + JSON reports | ✅ |
+| Parallel check modules + crawl fetches (`--concurrency`, deterministic order) | ✅ |
+| Custom check rules from JSON (`--rules`, data only — never executed) | ✅ |
+| TOML config defaults (`--config`, CLI overrides, no secrets allowed) | ✅ |
+| Interactive standalone HTML (severity filter + search) + versioned JSON (`schema_version`) | ✅ |
 | Optional AI planner (OpenAI-compatible) | ✅ |
 | Offline demo, zero dependencies | ✅ |
 
@@ -50,6 +53,8 @@ python3 -m apex scan https://target.example --i-am-authorized --auth-profile aut
 APEX_AUTH_COOKIE='session=...' python3 -m apex scan https://target.example --i-am-authorized --auth-env
 # CI regression gate: fail only on findings that are new vs the last report
 python3 -m apex scan https://target.example --i-am-authorized --json report.json --diff previous-report.json --fail-on high
+# Custom rules + shared defaults (CLI options override the config file)
+python3 -m apex scan https://target.example --i-am-authorized --rules examples/rules.example.json --config examples/apex.example.toml --concurrency 4
 ```
 
 ## Architecture
@@ -113,7 +118,7 @@ tech=nginx(high), React(medium)  findings=31  chains=6  pages=1 endpoints=3
 ```
 
 ## Reports
-Findings are grouped by severity (critical → info) in the terminal, HTML and JSON (`by_severity`) reports, each with a short remediation recommendation (`fix:` line in the terminal).
+Findings are grouped by severity (critical → info) in the terminal, HTML and JSON (`by_severity`) reports, each with a short remediation recommendation (`fix:` line in the terminal). JSON reports carry `schema_version` (currently `"1.0"`, independent of the tool version). The HTML report is a single standalone file — inline CSS/JS, no external resources — with severity filter buttons and a text search over the findings.
 
 ## New in v1.2.0 — and its limits
 - **security.txt / robots.txt**: one GET each (`/.well-known/security.txt`, falling back to `/security.txt`). SPA-style 200-HTML fallbacks are not counted as found. robots.txt sensitive paths are a disclosure lead only — APEX does not probe those paths, and a `Disallow` entry says nothing about whether the path is actually protected.
@@ -146,11 +151,19 @@ Built for authorized bug bounty and pentest work. No autonomous exploitation bey
 - **Polite delay** (`--delay SECONDS`, 0–60, scan/recon): request *starts* are spaced at least that far apart across crawl, sitemap, JS, exposed-file, security.txt/robots and CORS probes (and recon sources/host probes), shared across threads. Requests can still be in flight concurrently; the one TLS handshake check is not delayed.
 - **Crawl scope** (`--include GLOB` / `--exclude GLOB`, repeatable): path-only glob patterns (`fnmatch`; `*` crosses `/`, e.g. `/admin/*`, `*/logout*`) filter sitemap seeds and discovered links; exclude wins, and a non-empty include list must match. The start URL you named is always fetched, and scope applies to crawling only — exposed-file, security.txt/robots, CORS and same-origin JS fetches from fetched pages are not scope-filtered. Query strings are not matched.
 
+## New in v1.5.0 — and its limits
+- **Parallel execution** (`--concurrency N`, 1–64, default 8; `1` = sequential): check modules run concurrently over the already-fetched context and crawl pages are fetched in concurrent BFS batches. Results are assembled in the same deterministic order as a sequential run, and a failing check is isolated. The `--delay` gate still spaces every request *start* (shared across threads), credentials are still stripped on cross-origin redirects, real targets still require `--i-am-authorized`, and the AI planner is still opt-in via `--ai` only. Limits: `--threads` remains the separate knob for recon host probing and JS/exposed-file fetches; security.txt/robots/CORS probes and sitemap fetching stay sequential; checks are mostly CPU-light, so the win is mainly on larger crawls.
+- **Custom rules** (`--rules rules.json`, scan/demo; example: `examples/rules.example.json`): a strictly validated JSON file — unknown fields, duplicate ids, bad severities/regexes and nested-quantifier (catastrophic-backtracking-shaped) patterns are rejected before any request is sent. Rules are data only: nothing in the file is executed. Match types are `content` (regex over page body and/or same-origin JS, searched up to 200k chars per source), `header` (present, optionally matching a regex) and `header_missing`. Findings appear as module `custom-rules`, id `custom/<id>`, with redacted evidence, and flow through terminal/JSON/HTML/SARIF, `--fail-on` and `--diff` like built-in findings. Limits: at most 100 rules, one finding per rule (first matching source), no per-page/per-endpoint rules, and regex quality is the author's responsibility — a broad pattern will false-positive.
+- **TOML config** (`--config apex.toml`; example: `examples/apex.example.toml`): defaults for common options (`threads`, `concurrency`, `timeout`, `delay`, `crawl_depth`, `max_pages`, `no_sitemap`, `fail_on`, `ai`, `include`/`exclude`, `rules`, output paths). Loaded only when explicitly named — never auto-discovered — and command-line options always override it (a CLI `--include`/`--exclude` list replaces the config list; there is no CLI switch to turn a config `ai = true` back off for one run). Validation is strict (unknown keys/wrong types/out-of-range = exit 2), and `cookie`, `auth_profile`, `auth_env`, `i_am_authorized`, `target` and `diff` are rejected in config on purpose: secrets and authorization stay explicit per run. Scan-only keys in a shared config are ignored by `demo`/`report`/`recon` instead of erroring (CLI misuse still errors). Parsing uses `tomllib` on Python 3.11+; on 3.10 a built-in parser accepts exactly the documented flat subset.
+- **Versioned JSON**: scan/demo/report and recon JSON now include `schema_version: "1.0"`. It versions the report shape, not the tool, and only changes when fields are removed or change meaning; `--diff` still accepts older reports without it.
+- **Interactive HTML report**: severity filter buttons (with counts) and a text search filter finding rows client-side. The file is fully standalone (inline CSS/JS, no external resources, works offline), all finding text is HTML-escaped and sanitized, and auth secrets are scrubbed before writing, as before. Limit: filtering is presentational only — the full findings are in the file, so treat it as sensitive as the JSON report.
+
 ## Roadmap
 - [x] Authenticated crawling profiles (static cookie/headers; no login flow)
 - [ ] Parameter discovery + reflected-input checks
 - [ ] Subdomain takeover fingerprints
 - [x] SARIF output
+- [x] Custom check rules from JSON (data only; no plugin code execution)
 - [ ] Plugin marketplace format
 
 ## Author
