@@ -269,7 +269,7 @@ def test_sarif_structure_and_sanitization():
     doc=json.loads(to_sarif(summary("https://x.example/?api_key=shouldnotleak",fs,[])))
     assert doc["version"]=="2.1.0" and doc["$schema"].endswith("sarif-2.1.0.json")
     run=doc["runs"][0]
-    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.5.0"
+    assert run["tool"]["driver"]["name"]=="APEX" and run["tool"]["driver"]["version"]=="1.6.0"
     assert len(run["tool"]["driver"]["rules"])==2 and len(run["results"])==2
     assert run["results"][0]["level"]=="error" and run["results"][1]["level"]=="note"
     blob=json.dumps(doc)
@@ -572,9 +572,9 @@ def test_sitemap_seeds_respect_scope():
         srv.shutdown()
     assert c.crawl["sitemap_urls"]==1 and c.crawl["exclude"]==["/admin/*"]
     assert not any("admin" in h for h in hits)
-def test_version_150():
+def test_version_160():
     import apex
-    assert apex.__version__=="1.5.0"
+    assert apex.__version__=="1.6.0"
 def test_cli_scan_auth_env_cookie_precedence_and_exclude(tmp_path):
     import contextlib,io,json,os,apex.cli as cli
     secret="env-SECRETVALUE-555111"

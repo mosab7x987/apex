@@ -1,16 +1,28 @@
 import html,json
 from collections import Counter
-from .models import score,grade,SCHEMA_VERSION
+from .models import score,grade,SCHEMA_VERSION,CONFIDENCE_LEVELS,classify_confidence
 SEV_ORDER=("critical","high","medium","low","info")
 DEFAULT_FIX="Review manually and remediate per vendor guidance."
 def _groups(findings):
     return {s:[f for f in findings if f.get("severity")==s] for s in SEV_ORDER}
+def ensure_confidence(f):
+    """Copy of a finding dict with confidence fields filled in. Reports
+    written before v1.6.0 lack them; classify from the id so JSON/HTML/
+    SARIF/terminal re-emission of an old report still shows confidence.
+    Existing valid values are kept untouched."""
+    f=dict(f)
+    level,reason,verification=classify_confidence(f.get("id",""),f.get("module",""),
+                                                  f.get("title",""),f.get("evidence",""))
+    if f.get("confidence") not in CONFIDENCE_LEVELS: f["confidence"]=level
+    if not f.get("confidence_reason"): f["confidence_reason"]=reason
+    if not f.get("verification"): f["verification"]=verification
+    return f
 def summary(target,findings,chains,tech=None,tech_details=None,pages=None,endpoints=None,crawl=None):
     s=score(findings)
     ordered=sorted(findings,key=lambda f:SEV_ORDER.index(f.severity) if f.severity in SEV_ORDER else len(SEV_ORDER))
     dicts=[]
     for f in ordered:
-        d=f.to_dict(); d["recommendation"]=d.get("recommendation") or DEFAULT_FIX; dicts.append(d)
+        d=ensure_confidence(f.to_dict()); d["recommendation"]=d.get("recommendation") or DEFAULT_FIX; dicts.append(d)
     groups=_groups(dicts)
     return {"schema_version":SCHEMA_VERSION,"target":target,"score":s,"grade":grade(s),"tech":tech or [],
             "tech_details":tech_details or [],"pages":pages or [],
@@ -39,19 +51,24 @@ def to_sarif(data):
     level={"critical":"error","high":"error","medium":"warning","low":"note","info":"note"}
     rules={}; results=[]
     target=_sanitize(data.get("target",""))
-    for f in data.get("findings",[]):
+    for raw in data.get("findings",[]):
+        f=ensure_confidence(raw)
         rid=f.get("id") or "apex-finding"
         if rid not in rules:
             rules[rid]={"id":rid,"name":_re.sub(r"[^A-Za-z0-9]","",rid.title()) or "ApexFinding",
                         "shortDescription":{"text":_sanitize(f.get("title",rid))},
                         "fullDescription":{"text":_sanitize(f.get("recommendation") or DEFAULT_FIX)},
                         "defaultConfiguration":{"level":level.get(f.get("severity"),"warning")},
-                        "properties":{"module":f.get("module",""),"severity":f.get("severity","")}}
+                        "properties":{"module":f.get("module",""),"severity":f.get("severity",""),
+                        "confidence":f.get("confidence","")}}
         results.append({"ruleId":rid,"level":level.get(f.get("severity"),"warning"),
             "message":{"text":_sanitize(f"{f.get('title','')}: {f.get('evidence','')}")},
             "locations":[{"physicalLocation":{"artifactLocation":{"uri":target},
                           "region":{"startLine":1}}}],
-            "properties":{"severity":f.get("severity",""),"module":f.get("module","")}})
+            "properties":{"severity":f.get("severity",""),"module":f.get("module",""),
+                          "confidence":f.get("confidence",""),
+                          "confidence_reason":_sanitize(f.get("confidence_reason","")),
+                          "verification":_sanitize(f.get("verification",""))}})
     doc={"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0",
          "runs":[{"tool":{"driver":{"name":"APEX","version":__version__,
                   "informationUri":"https://github.com/mosab7x987/apex",
@@ -70,7 +87,8 @@ def terminal(data):
         if not group: continue
         lines.append(f"== {sev.upper()} ({len(group)}) ==")
         for f in group:
-            lines.append(f"[{sev.upper():8}] {f['module']:16} {f['title']} — {f['evidence']}")
+            f=ensure_confidence(f)
+            lines.append(f"[{sev.upper():8}] {f['module']:16} {f['title']} — {f['evidence']} (confidence: {f['confidence']})")
             lines.append(f"{'':11}fix: {f.get('recommendation') or DEFAULT_FIX}")
     for c in data["chains"]: lines.append(f"[CHAIN {c['priority']}] {c['name']}")
     return "\n".join(lines)
@@ -78,8 +96,17 @@ def to_json(data):
     """JSON report. schema_version is always present (reports re-emitted
     from an older file gain the current one; the shape is unchanged apart
     from that field)."""
-    if isinstance(data,dict) and "schema_version" not in data:
-        data={"schema_version":SCHEMA_VERSION,**data}
+    if isinstance(data,dict):
+        data=dict(data)
+        if "schema_version" not in data:
+            data={"schema_version":SCHEMA_VERSION,**data}
+        if isinstance(data.get("findings"),list):
+            data["findings"]=[ensure_confidence(f) if isinstance(f,dict) else f
+                              for f in data["findings"]]
+        if isinstance(data.get("by_severity"),dict):
+            data["by_severity"]={k:[ensure_confidence(f) if isinstance(f,dict) else f
+                                     for f in v] if isinstance(v,list) else v
+                                  for k,v in data["by_severity"].items()}
     return json.dumps(data,indent=2)
 # Static inline script: no report data is interpolated into it, so finding
 # text can never break out of the script block. Filtering is client-side
@@ -134,14 +161,16 @@ def to_html(data):
         group=groups.get(sev) or []
         if not group: continue
         rows="".join(
-            f'<tr class="finding" data-severity="{sev}">'
+            f'<tr class="finding" data-severity="{sev}" data-confidence="{esc(f.get("confidence",""))}">'
             f"<td>{esc(f.get('module',''))}</td><td>{esc(f.get('title',''))}</td>"
+            f"<td><b>{esc(f.get('confidence',''))}</b><br>{esc(f.get('confidence_reason',''))}"
+            f"<br><i>Verify:</i> {esc(f.get('verification',''))}</td>"
             f"<td>{esc(f.get('evidence',''))}</td>"
             f"<td>{esc(f.get('recommendation') or DEFAULT_FIX)}</td></tr>"
-            for f in group)
+            for f in (ensure_confidence(x) for x in group))
         sections+=(f'<section class="sev" data-severity="{sev}">'
                    f"<h3>{sev.upper()} ({len(group)})</h3>"
-                   f"<table><tr><th>Module</th><th>Title</th><th>Evidence</th>"
+                   f"<table><tr><th>Module</th><th>Title</th><th>Confidence</th><th>Evidence</th>"
                    f"<th>Recommendation</th></tr>{rows}</table></section>")
     chains="".join(f"<li><b>{esc(c.get('name',''))}</b> ({esc(c.get('priority',''))}/100) — {esc(c.get('impact',''))}</li>"
                    for c in data.get("chains",[]))

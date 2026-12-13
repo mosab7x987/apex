@@ -21,6 +21,7 @@ def hackerone_report(finding):
     return f"""# {finding.title}
 
 **Severity:** {finding.severity}  
+**Confidence:** {getattr(finding,"confidence","needs-review")} — {getattr(finding,"confidence_reason","")}  
 **Module:** {finding.module}  
 **Target:** {finding.target}
 

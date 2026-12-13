@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 from ..models import Finding
 def F(id,title,sev,mod,ctx,ev="",rec=""): return Finding(id,title,sev,mod,ctx.url,ev,rec)
 def check_headers(ctx):
-    out=[];h={k.lower():v for k,v in ctx.headers.items()}
+    out=[];h={str(k).lower():str(v or "") for k,v in (ctx.headers or {}).items()}
     req=[("strict-transport-security","HSTS missing","high"),("content-security-policy","Content-Security-Policy missing","high"),
     ("x-content-type-options","X-Content-Type-Options missing","medium"),("referrer-policy","Referrer-Policy missing","low"),
     ("permissions-policy","Permissions-Policy missing","low")]
@@ -22,7 +22,9 @@ def check_headers(ctx):
     return out
 def check_cookies(ctx):
     out=[]
-    for c in ctx.cookies:
+    for c in ctx.cookies or []:
+        c=str(c or "")
+        if not c.strip(): continue
         low=c.lower(); name=c.split("=")[0]
         if "samesite" not in low: out.append(F("cookie-samesite","Cookie without SameSite","medium","cookies",ctx,name,"Set SameSite=Lax or Strict."))
         if "httponly" not in low: out.append(F("cookie-httponly","Cookie without HttpOnly","medium","cookies",ctx,name,"Set HttpOnly on session cookies."))
@@ -30,12 +32,13 @@ def check_cookies(ctx):
         if "samesite=none" in low.replace(" ","") and "secure" not in low: out.append(F("cookie-none","SameSite=None without Secure","high","cookies",ctx,name,"SameSite=None requires Secure."))
     return out
 def check_cors(ctx):
-    h={k.lower():v for k,v in ctx.headers.items()}; out=[]
+    h={str(k).lower():str(v or "") for k,v in (ctx.headers or {}).items()}; out=[]
     # Active probe results (see recon.build_context): a foreign Origin was
     # sent and the response checked for reflection. Heuristic: one probe
     # origin + "null", no preflight, root URL only.
     for probe in getattr(ctx,"cors_probes",[]) or []:
-        origin=probe.get("origin",""); acao_p=(probe.get("acao") or "").strip()
+        if not isinstance(probe,dict): continue
+        origin=str(probe.get("origin","") or ""); acao_p=str(probe.get("acao") or "").strip()
         cred_p=bool(probe.get("credentials"))
         if origin and acao_p==origin:
             if origin=="null":
@@ -53,7 +56,7 @@ def check_cors(ctx):
 def check_exposed(ctx):
     out=[]
     sev={".env":"critical",".git":"critical","backup":"high","phpinfo":"high","server-status":"medium",".sql":"critical"}
-    for path,status in ctx.exposed.items():
+    for path,status in (ctx.exposed or {}).items():
         if status==200:
             s=next((v for k,v in sev.items() if k in path),"high")
             out.append(F("exposed"+path,f"Exposed sensitive file {path}",s,"exposed-files",ctx,f"GET {path} -> 200","Remove/block access to sensitive files."))
@@ -62,8 +65,9 @@ TOKEN_RE=re.compile(r"(csrf|xsrf|authenticity_token|_token|nonce)",re.I)
 SENSITIVE=re.compile(r"(email|password|transfer|delete|payment|settings|account)",re.I)
 def check_csrf(ctx):
     out=[]
-    for form in ctx.forms:
-        action=form.get("action",""); method=form.get("method","get").lower(); fields=form.get("fields",[])
+    for form in ctx.forms or []:
+        if not isinstance(form,dict): continue
+        action=str(form.get("action","") or ""); method=str(form.get("method","get") or "get").lower(); fields=[str(f) for f in (form.get("fields") or [])]
         has_token=any(TOKEN_RE.search(f) for f in fields)
         sensitive=bool(SENSITIVE.search(action+" "+" ".join(fields)))
         if method=="post" and not has_token:
@@ -91,9 +95,10 @@ SECRET_PATTERNS=[
 def redact(s): return s[:6]+"****(len=%d)"%len(s) if len(s)>6 else "****"
 def check_js_secrets(ctx):
     out=[]; seen=set()
-    sources=dict(ctx.js_bodies); 
+    sources=dict(ctx.js_bodies or {}); 
     if ctx.body: sources[ctx.url]=ctx.body
     for src,body in sources.items():
+        if not isinstance(body,str) or not body: continue
         for name,pat,sev in SECRET_PATTERNS:
             for m in re.finditer(pat,body):
                 val=m.group(0)
@@ -105,7 +110,8 @@ def check_js_secrets(ctx):
     return out
 def check_open_redirect(ctx):
     out=[]
-    for link in ctx.links:
+    for link in ctx.links or []:
+        if not isinstance(link,str): continue
         if re.search(r"[?&](next|redirect|url|return|continue|dest)=",link,re.I):
             out.append(F("open-redirect","Possible open-redirect parameter","medium","open-redirect",ctx,link,"Allowlist redirect destinations."))
     return out
@@ -134,7 +140,7 @@ RESOURCE_RE=re.compile(r"<(script|link|img|iframe|source|video|audio|embed|objec
 ATTR_RE=re.compile(r"""(\w[\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 def _resources(ctx):
     """Subresources from recon's parser, or a regex fallback on the body."""
-    if getattr(ctx,"resources",None): return ctx.resources
+    if getattr(ctx,"resources",None): return [r for r in ctx.resources if isinstance(r,dict)]
     out=[]
     for tag,attrs in RESOURCE_RE.findall(ctx.body or ""):
         a={k.lower():(v1 or v2 or v3) for k,v1,v2,v3 in ATTR_RE.findall(attrs)}
@@ -179,7 +185,8 @@ def parse_security_txt(text):
     for line in (text or "").splitlines():
         line=line.strip()
         if not line or line.startswith("#") or ":" not in line: continue
-        k,v=line.split(":",1); fields.setdefault(k.strip().lower(),[]).append(v.strip())
+        k,v=line.split(":",1); k=k.strip().lower()
+        if k: fields.setdefault(k,[]).append(v.strip())
     return fields
 def check_security_txt(ctx):
     info=getattr(ctx,"security_txt",None)
@@ -233,7 +240,8 @@ def check_endpoints(ctx):
         from ..recon import extract_endpoints
         eps=extract_endpoints(getattr(ctx,"js_bodies",{}) or {},ctx.url)
     out=[]; by_kind={}
-    for e in eps: by_kind.setdefault(e.get("kind","other"),[]).append(e.get("path",""))
+    for e in eps:
+        if isinstance(e,dict): by_kind.setdefault(e.get("kind","other"),[]).append(e.get("path",""))
     for kind in sorted(by_kind):
         paths=sorted(set(by_kind[kind]))
         shown=", ".join(paths[:5])+(f" (+{len(paths)-5} more)" if len(paths)>5 else "")
@@ -245,6 +253,8 @@ def check_tech(ctx):
     details=getattr(ctx,"tech_details",None) or []
     if not details and getattr(ctx,"tech",None):
         details=[{"name":t,"confidence":"medium","evidence":"fingerprint"} for t in ctx.tech]
+    if not details: return []
+    details=[d for d in details if isinstance(d,dict) and d.get("name")]
     if not details: return []
     shown=", ".join(f"{d['name']} ({d.get('confidence','?')})" for d in details[:12])
     return [F("tech-fingerprint","Technology fingerprint (heuristic)","info","tech",ctx,shown,

@@ -12,6 +12,76 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 
 > ⚠️ Authorized testing only. Real targets require `--i-am-authorized`. Only test systems you own or are explicitly permitted to test (in-scope bug bounty programs).
 
+## When to use APEX — and when not
+
+**Use it when** you want a fast, zero-dependency first pass over a web
+target you are authorized to test: recon, security-header/cookie/CORS/
+exposed-file/CSRF/secret checks, attack-chain correlation, and
+report/PoC drafts — with JSON/SARIF output and CI gates
+(`--fail-on`, `--diff`) so it can run on every deploy. Every finding
+carries a `confidence` level (`confirmed` / `likely` / `needs-review`)
+with the reason and how to verify it, and the tool's accuracy on its
+synthetic benchmark is measured, not asserted:
+[benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md) (v1.6.0:
+65 cases, precision 85.9%, recall 93.2% — with the false
+positives/negatives and measurement limits listed there).
+
+**Don't use it when** you need deep or authenticated application
+testing (no login flows, no JS-rendered DOM, no form submission, no
+parameter fuzzing), proof of exploitability (findings are leads to
+verify manually — APEX does not exploit targets), or coverage of
+non-web surfaces. It complements a proxy/manual testing and dedicated
+scanners; it does not replace them.
+
+## Quick start
+
+```bash
+git clone https://github.com/mosab7x987/apex
+cd apex
+python3 -m apex demo   # offline, fabricated target, no network
+python3 -m apex scan https://target.example --i-am-authorized --json report.json --html report.html
+```
+
+Python 3.10+, standard library only — nothing to install.
+
+## CI example
+
+Fail the build on new high-severity findings and upload SARIF to code
+scanning (GitHub Actions sketch; adapt the target/authorization to a
+system you own, e.g. a staging deployment):
+
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+  with: {python-version: "3.12"}
+- name: APEX scan (authorized staging target)
+  run: >
+    python3 -m apex scan https://staging.example.com --i-am-authorized
+    --json report.json --sarif report.sarif
+    --diff previous-report.json --fail-on high
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
+  with: {sarif_file: report.sarif}
+```
+
+`--fail-on high` alone (without `--diff`) fails on any current
+high-or-above finding; with `--diff` it fails only on findings that
+are new versus the previous report.
+
+## Responsible, authorized use
+
+Only test systems you own or are explicitly permitted to test
+(in-scope bug bounty programs, your own staging). Real targets
+require `--i-am-authorized` on every run — it cannot come from a
+config file. Respect program scope and rate limits (`--delay`,
+`--include`/`--exclude`, `--max-pages` help you stay polite and in
+scope), keep auth profiles out of version control, and verify every
+finding manually before reporting it. See [SECURITY.md](SECURITY.md).
+
+Release history: [CHANGELOG.md](CHANGELOG.md) ·
+Benchmark: [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md) ·
+Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
 ## Why APEX
 
 | Capability | APEX |
@@ -32,13 +102,15 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 | TOML config defaults (`--config`, CLI overrides, no secrets allowed) | ✅ |
 | Interactive standalone HTML (severity filter + search) + versioned JSON (`schema_version`) | ✅ |
 | Optional AI planner (OpenAI-compatible) | ✅ |
+| Finding confidence (`confirmed`/`likely`/`needs-review`) + reason + verification step | ✅ |
+| Synthetic benchmark with measured precision/recall (`benchmarks/`) | ✅ |
 | Offline demo, zero dependencies | ✅ |
 
 ## Report preview
 
 ![APEX report](assets/report.png)
 
-## Quick start
+## More commands
 
 ```bash
 git clone https://github.com/mosab7x987/apex
@@ -95,11 +167,11 @@ APEX correlates findings into exploitable paths, e.g. *exposed secret + permissi
 APEX  target=https://demo.apex.local/  score=0/100 grade=F
 tech=nginx(high), React(medium)  findings=31  chains=6  pages=1 endpoints=3
 == CRITICAL (7) ==
-[CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
+[CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true (confidence: confirmed)
            fix: Reflect only trusted origins when credentials are allowed.
-[CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200
+[CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200 (confidence: confirmed)
            fix: Remove/block access to sensitive files.
-[CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200
+[CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200 (confidence: confirmed)
            fix: Remove/block access to sensitive files.
 [CRITICAL] csrf             State-changing form without anti-CSRF token — POST /account/email fields=['email']
            fix: Add per-session anti-CSRF token and verify server-side.
@@ -157,6 +229,36 @@ Built for authorized bug bounty and pentest work. No autonomous exploitation bey
 - **TOML config** (`--config apex.toml`; example: `examples/apex.example.toml`): defaults for common options (`threads`, `concurrency`, `timeout`, `delay`, `crawl_depth`, `max_pages`, `no_sitemap`, `fail_on`, `ai`, `include`/`exclude`, `rules`, output paths). Loaded only when explicitly named — never auto-discovered — and command-line options always override it (a CLI `--include`/`--exclude` list replaces the config list; there is no CLI switch to turn a config `ai = true` back off for one run). Validation is strict (unknown keys/wrong types/out-of-range = exit 2), and `cookie`, `auth_profile`, `auth_env`, `i_am_authorized`, `target` and `diff` are rejected in config on purpose: secrets and authorization stay explicit per run. Scan-only keys in a shared config are ignored by `demo`/`report`/`recon` instead of erroring (CLI misuse still errors). Parsing uses `tomllib` on Python 3.11+; on 3.10 a built-in parser accepts exactly the documented flat subset.
 - **Versioned JSON**: scan/demo/report and recon JSON now include `schema_version: "1.0"`. It versions the report shape, not the tool, and only changes when fields are removed or change meaning; `--diff` still accepts older reports without it.
 - **Interactive HTML report**: severity filter buttons (with counts) and a text search filter finding rows client-side. The file is fully standalone (inline CSS/JS, no external resources, works offline), all finding text is HTML-escaped and sanitized, and auth secrets are scrubbed before writing, as before. Limit: filtering is presentational only — the full findings are in the file, so treat it as sensitive as the JSON report.
+
+## New in v1.6.0 — and its limits
+- **Measured accuracy**: `benchmarks/` contains 65 synthetic cases with known ground truth (including SPA fallback, missing security.txt and healthy CORS, plus cases APEX is known to get wrong). Latest local run: TP=55 FP=9 FN=4 TN=117, precision 85.9%, recall 93.2%. The cases are self-authored and scoring is per labeled assertion, so read the limits in [benchmarks/BENCHMARKS.md](benchmarks/BENCHMARKS.md) before quoting the numbers.
+- **Finding confidence**: every finding carries `confidence` (`confirmed` = directly observed in a response, `likely` = strong pattern, exploitability unproven, `needs-review` = heuristic lead), a short `confidence_reason`, and a `verification` step — in terminal, JSON, HTML and SARIF. On the benchmark, `confirmed` findings were 93.2% precise versus 63.6% for `likely`. Confidence is assigned by finding type, not per-instance evidence strength, so treat it as triage guidance, not proof. Pre-v1.6.0 reports are backfilled when re-emitted and `--diff` still matches them.
+- **Edge-case hardening**: malformed parsed data (None/wrong-type fields, garbage HTML/XML/security.txt) degrades to "no evidence" instead of crashing a scan; local-server tests cover timeouts, refused connections, garbage responses, redirect loops and body truncation.
+
+## Resource limits
+
+Every knob that bounds work against a target, with defaults. All are
+validated before any request is sent; out-of-range values exit 2.
+
+| Limit | Flag / config key | Default | Range |
+|---|---|---|---|
+| Per-request timeout | `--timeout` | 10s | 1–300s |
+| Response body cap (per request, truncated beyond) | `--max-response-bytes` | 2,000,000 | 1,024–20,000,000 |
+| Check/crawl concurrency | `--concurrency` | 8 | 1–64 |
+| Recon + JS/exposed fetch threads | `--threads` | 10 | 1–64 |
+| Delay between request starts | `--delay` | 0s | 0–60s |
+| Crawl depth / pages | `--crawl-depth` / `--max-pages` | 1 / 20 | 0–3 / 1–100 |
+
+Fixed internal caps (not configurable): at most 15 same-origin JS
+files fetched, 9 exposed-file paths probed, 3 sitemap files, 100
+discovered endpoints kept, 200 recon hosts probed, custom rules
+searched over at most 200k chars per source (max 100 rules), config
+files at most 64 KiB, rules files at most 256 KiB. The TLS handshake
+check uses the `--timeout` value. Response truncation is silent:
+checks only see the first `--max-response-bytes` of a body, so a
+secret or form beyond the cap is missed — raise the cap for very
+large pages, at the cost of memory (worst case roughly
+`threads × max-response-bytes` for parallel fetches).
 
 ## Roadmap
 - [x] Authenticated crawling profiles (static cookie/headers; no login flow)

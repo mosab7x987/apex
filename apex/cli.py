@@ -103,7 +103,7 @@ def require_auth(args):
 # Options that may come from a --config TOML file. Their argparse default
 # is None so an explicitly-given CLI value can be told apart from "unset"
 # and always wins over the config file (v1.5.0).
-_DEFAULTS={"threads":10,"concurrency":DEFAULT_CONCURRENCY,"timeout":10,
+_DEFAULTS={"threads":10,"concurrency":DEFAULT_CONCURRENCY,"timeout":10,"max_response_bytes":2000000,
            "delay":0.0,"crawl_depth":1,"max_pages":20,"include":[],"exclude":[],
            "ai":False,"no_sitemap":False}
 def _apply_config(args):
@@ -135,7 +135,7 @@ def _validate(args):
         args.include,args.exclude=compile_scope(args.include,args.exclude)
     except ValueError as e:
         raise CliError(str(e))
-    for name,low,high in (("threads",1,64),("timeout",1,300),
+    for name,low,high in (("threads",1,64),("timeout",1,300),("max_response_bytes",1024,20000000),
                           ("crawl_depth",0,3),("max_pages",1,100)):
         value=getattr(args,name)
         if isinstance(value,bool) or not isinstance(value,int) or not low<=value<=high:
@@ -174,6 +174,7 @@ def main(argv=None):
         s.add_argument("--threads",type=int,default=None,help="worker threads for recon probing and JS/exposed fetches, 1-64 (default 10)")
         s.add_argument("--concurrency",type=int,default=None,help="max check modules / crawl fetches at once, 1-64 (default 8; 1 = sequential)")
         s.add_argument("--timeout",type=int,default=None,help="per-request timeout seconds, 1-300 (default 10)")
+        s.add_argument("--max-response-bytes",type=int,default=None,help="cap on each response body read, 1024-20000000 bytes (default 2000000; larger bodies are truncated)")
         s.add_argument("--cookie",help="session cookie (prefer --auth-profile/--auth-env: argv is visible in process lists)")
         s.add_argument("--poc-dir")
         s.add_argument("--ai",action="store_true",default=None,help="opt in to the AI planner (sends findings to the configured external API)")
@@ -218,7 +219,7 @@ def _run(args):
                               crawl_depth=args.crawl_depth,max_pages=args.max_pages,
                               use_sitemap=not args.no_sitemap,auth=args._auth,
                               delay=args.delay,include=args.include,exclude=args.exclude,
-                              concurrency=args.concurrency)
+                              concurrency=args.concurrency,max_bytes=args.max_response_bytes)
         except Exception as e:
             print("Error: scan failed:",redact_secrets(str(e),_secrets(args)),file=sys.stderr)
             return 1
@@ -228,7 +229,7 @@ def _run(args):
     if args.cmd=="recon":
         if not require_auth(args): return 2
         from .recon import recon
-        r=recon(args.target,args.threads,args.timeout,delay=args.delay)
+        r=recon(args.target,args.threads,args.timeout,delay=args.delay,max_bytes=args.max_response_bytes)
         print(f"APEX recon {r['domain']}: {len(r['subdomains'])} subdomains, {len(r['live'])} live")
         for h in r["live"]: print(f" {h['url']} [{h['status']}] {','.join(h['tech'])} {h['title']}")
         if args.json: open(args.json,"w").write(json.dumps(r,indent=2));print("JSON:",args.json)

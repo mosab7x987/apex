@@ -1,71 +1,71 @@
 APEX  target=https://demo.apex.local/  score=0/100 grade=F
 tech=nginx(high), React(medium)  findings=31  chains=6  pages=1 endpoints=3
 == CRITICAL (7) ==
-[CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
+[CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true (confidence: confirmed)
            fix: Reflect only trusted origins when credentials are allowed.
-[CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200
+[CRITICAL] exposed-files    Exposed sensitive file /.env — GET /.env -> 200 (confidence: confirmed)
            fix: Remove/block access to sensitive files.
-[CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200
+[CRITICAL] exposed-files    Exposed sensitive file /.git/config — GET /.git/config -> 200 (confidence: confirmed)
            fix: Remove/block access to sensitive files.
-[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /account/email fields=['email']
+[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /account/email fields=['email'] (confidence: likely)
            fix: Add per-session anti-CSRF token and verify server-side.
-[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to']
+[CRITICAL] csrf             State-changing form without anti-CSRF token — POST /transfer fields=['amount', 'to'] (confidence: likely)
            fix: Add per-session anti-CSRF token and verify server-side.
-[CRITICAL] js-secrets       Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28)
+[CRITICAL] js-secrets       Exposed Stripe live key in JavaScript — https://demo.apex.local/app.js: sk_liv****(len=28) (confidence: likely)
            fix: Remove secrets from client code; rotate exposed credentials.
-[CRITICAL] js-secrets       Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20)
+[CRITICAL] js-secrets       Exposed AWS access key in JavaScript — https://demo.apex.local/: AKIAFA****(len=20) (confidence: likely)
            fix: Remove secrets from client code; rotate exposed credentials.
 == HIGH (4) ==
-[HIGH    ] headers          HSTS missing — strict-transport-security header absent
+[HIGH    ] headers          HSTS missing — strict-transport-security header absent (confidence: confirmed)
            fix: Add a strict strict-transport-security header.
-[HIGH    ] headers          Content-Security-Policy missing — content-security-policy header absent
+[HIGH    ] headers          Content-Security-Policy missing — content-security-policy header absent (confidence: confirmed)
            fix: Add a strict content-security-policy header.
-[HIGH    ] exposed-files    Exposed sensitive file /phpinfo.php — GET /phpinfo.php -> 200
+[HIGH    ] exposed-files    Exposed sensitive file /phpinfo.php — GET /phpinfo.php -> 200 (confidence: confirmed)
            fix: Remove/block access to sensitive files.
-[HIGH    ] csrf             Sensitive action via GET — GET /account/delete
+[HIGH    ] csrf             Sensitive action via GET — GET /account/delete (confidence: likely)
            fix: Use POST + anti-CSRF token for state changes.
 == MEDIUM (8) ==
-[MEDIUM  ] headers          X-Content-Type-Options missing — x-content-type-options header absent
+[MEDIUM  ] headers          X-Content-Type-Options missing — x-content-type-options header absent (confidence: confirmed)
            fix: Add a strict x-content-type-options header.
-[MEDIUM  ] headers          Clickjacking protection missing — No X-Frame-Options / frame-ancestors
+[MEDIUM  ] headers          Clickjacking protection missing — No X-Frame-Options / frame-ancestors (confidence: confirmed)
            fix: Add X-Frame-Options: DENY or CSP frame-ancestors.
-[MEDIUM  ] cookies          Cookie without SameSite — session
+[MEDIUM  ] cookies          Cookie without SameSite — session (confidence: confirmed)
            fix: Set SameSite=Lax or Strict.
-[MEDIUM  ] cookies          Cookie without HttpOnly — session
+[MEDIUM  ] cookies          Cookie without HttpOnly — session (confidence: confirmed)
            fix: Set HttpOnly on session cookies.
-[MEDIUM  ] cookies          Cookie without Secure — session
+[MEDIUM  ] cookies          Cookie without Secure — session (confidence: confirmed)
            fix: Set Secure on all cookies.
-[MEDIUM  ] open-redirect    Possible open-redirect parameter — https://demo.apex.local/login?next=https://evil.example
+[MEDIUM  ] open-redirect    Possible open-redirect parameter — https://demo.apex.local/login?next=https://evil.example (confidence: needs-review)
            fix: Allowlist redirect destinations.
-[MEDIUM  ] tls              TLS certificate expiring soon — 12 days left
+[MEDIUM  ] tls              TLS certificate expiring soon — 12 days left (confidence: confirmed)
            fix: Renew certificate.
-[MEDIUM  ] mixed-content    Mixed content (passive) on HTTPS page — img: http://cdn.example/x.png
+[MEDIUM  ] mixed-content    Mixed content (passive) on HTTPS page — img: http://cdn.example/x.png (confidence: confirmed)
            fix: Serve all resources over HTTPS (or remove them).
 == LOW (5) ==
-[LOW     ] headers          Referrer-Policy missing — referrer-policy header absent
+[LOW     ] headers          Referrer-Policy missing — referrer-policy header absent (confidence: confirmed)
            fix: Add a strict referrer-policy header.
-[LOW     ] headers          Permissions-Policy missing — permissions-policy header absent
+[LOW     ] headers          Permissions-Policy missing — permissions-policy header absent (confidence: confirmed)
            fix: Add a strict permissions-policy header.
-[LOW     ] headers          server version disclosed — nginx/1.18
+[LOW     ] headers          server version disclosed — nginx/1.18 (confidence: confirmed)
            fix: Remove or genericize version-disclosing headers.
-[LOW     ] robots           Sensitive paths disclosed in robots.txt — /admin/, /backup/
+[LOW     ] robots           Sensitive paths disclosed in robots.txt — /admin/, /backup/ (confidence: needs-review)
            fix: robots.txt is public, not access control: ensure these paths require authentication/authorization, and avoid listing truly sensitive paths.
-[LOW     ] sri              Cross-origin resource without SRI — script: https://cdn.example/lib.js
+[LOW     ] sri              Cross-origin resource without SRI — script: https://cdn.example/lib.js (confidence: confirmed)
            fix: Add integrity="sha384-..." and crossorigin to cross-origin scripts/styles, or self-host them.
 == INFO (7) ==
-[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/i****(len=19)
+[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/i****(len=19) (confidence: needs-review)
            fix: Remove secrets from client code; rotate exposed credentials.
-[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/v****(len=16)
+[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/v****(len=16) (confidence: needs-review)
            fix: Remove secrets from client code; rotate exposed credentials.
-[INFO    ] security-txt     security.txt missing — /.well-known/security.txt not found
+[INFO    ] security-txt     security.txt missing — /.well-known/security.txt not found (confidence: confirmed)
            fix: Publish /.well-known/security.txt (RFC 9116) with Contact and Expires fields.
-[INFO    ] endpoints        JS endpoints discovered (admin/internal) — /api/internal/users
+[INFO    ] endpoints        JS endpoints discovered (admin/internal) — /api/internal/users (confidence: needs-review)
            fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
-[INFO    ] endpoints        JS endpoints discovered (api) — /api/v1/accounts
+[INFO    ] endpoints        JS endpoints discovered (api) — /api/v1/accounts (confidence: needs-review)
            fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
-[INFO    ] endpoints        JS endpoints discovered (graphql) — /graphql
+[INFO    ] endpoints        JS endpoints discovered (graphql) — /graphql (confidence: needs-review)
            fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
-[INFO    ] tech             Technology fingerprint (heuristic) — nginx (high), React (medium)
+[INFO    ] tech             Technology fingerprint (heuristic) — nginx (high), React (medium) (confidence: needs-review)
            fix: Confirm versions manually and keep the stack patched; fingerprints can be spoofed or stale.
 [CHAIN 98] Exposed secret + permissive CORS -> account takeover path
 [CHAIN 97] Environment secrets disclosure via .env

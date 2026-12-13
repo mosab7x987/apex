@@ -24,6 +24,7 @@ SCHEMA = {
     "threads": ("int", 1, 64),
     "concurrency": ("int", 1, 64),
     "timeout": ("int", 1, 300),
+    "max_response_bytes": ("int", 1024, 20000000),
     "delay": ("number", 0, 60),
     "crawl_depth": ("int", 0, 3),
     "max_pages": ("int", 1, 100),

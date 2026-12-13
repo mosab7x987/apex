@@ -9,7 +9,7 @@ finding counts as fixed+new rather than remaining.
 import re
 from collections import Counter, defaultdict
 
-from .report import SEV_ORDER, _sanitize
+from .report import SEV_ORDER, _sanitize, ensure_confidence
 
 
 class DiffError(ValueError):
@@ -35,8 +35,10 @@ def _findings_of(data, label):
 
 def _public(finding):
     """Sanitized copy safe to embed in output (no cookies/tokens/query secrets)."""
+    # ensure_confidence backfills pre-v1.6.0 reports; confidence is not
+    # part of finding identity (_key), so old-vs-new diffs still match.
     return {k: (_sanitize(v) if isinstance(v, str) else v)
-            for k, v in finding.items()}
+            for k, v in ensure_confidence(finding).items()}
 
 
 def diff_reports(previous, current):
