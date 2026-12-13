@@ -3,9 +3,11 @@ requires=["setuptools>=61"]
 build-backend="setuptools.build_meta"
 [project]
 name="apex-hunter"
-version="1.0.0"
-description="APEX: autonomous offensive-security platform for bug bounty hunters"
+version="1.1.0"
+description="APEX: assisted security-audit tool for authorized bug bounty and pentest work"
+readme="README.md"
 requires-python=">=3.10"
+dependencies=[]
 license={text="MIT"}
 [project.scripts]
 apex="apex.cli:main"

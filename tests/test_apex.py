@@ -33,3 +33,32 @@ def test_h1(): assert "Severity" in hackerone_report(Finding("x","T","high","m",
 def test_score_grade(): assert score([])==100 and grade(100)=="A" and grade(0)=="F"
 def test_demo():
     fs=run_checks(demo_context()); assert len(fs)>=15 and len(correlate(fs))>=2
+def test_poc_escapes_html():
+    poc=csrf_poc({"action":'/t"><script>alert(1)</script>',"method":"post","fields":['a"><b>']},"https://x.example/")
+    assert "<script>alert(1)</script>" not in poc and "&quot;" in poc
+def test_ai_planner_is_opt_in():
+    import apex.cli as cli
+    called=[]
+    original=cli.ai_plan
+    cli.ai_plan=lambda f,c: called.append(1) or "ai steps"
+    try:
+        data={"findings":[],"chains":[],"target":"https://x.example/"}
+        cli.plan_from(data)  # default: must not call the AI planner
+        assert called==[]
+        assert cli.plan_from(data,use_ai=True)==["ai steps"] and called==[1]
+    finally:
+        cli.ai_plan=original
+def test_exposed_content_check():
+    from apex.recon import looks_like_exposed
+    spa="<!doctype html><html><body>app</body></html>"
+    assert not looks_like_exposed("/.env",spa)
+    assert looks_like_exposed("/.env","APP_KEY=abc\n")
+    assert not looks_like_exposed("/backup.zip",spa)
+    assert looks_like_exposed("/.git/HEAD","ref: refs/heads/main\n")
+def test_cookie_stripped_cross_origin():
+    import urllib.request
+    from apex.recon import CookieSafeRedirectHandler
+    req=urllib.request.Request("https://a.example/x",headers={"Cookie":"session=secret"})
+    new=CookieSafeRedirectHandler().redirect_request(req,None,302,"Found",{},"https://b.example/y")
+    headers={k.lower() for k in list(new.headers)+list(new.unredirected_hdrs)}
+    assert "cookie" not in headers

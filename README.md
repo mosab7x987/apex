@@ -8,7 +8,7 @@
 
 **One command. Full attack surface. Attack chains, not just findings.**
 
-APEX is an autonomous offensive-security platform for bug bounty hunters and red teams: recon, vulnerability hunting, attack-chain correlation, and HackerOne-ready reporting — in a single zero-dependency Python tool.
+APEX is an assisted security-audit tool for authorized bug bounty and pentest work: recon, heuristic vulnerability checks, attack-chain correlation, and report/PoC drafts you review before use — in a single zero-dependency Python tool. It does not exploit targets autonomously; findings are leads to verify manually.
 
 > ⚠️ Authorized testing only. Real targets require `--i-am-authorized`. Only test systems you own or are explicitly permitted to test (in-scope bug bounty programs).
 
@@ -20,7 +20,7 @@ APEX is an autonomous offensive-security platform for bug bounty hunters and red
 | Live probing + tech fingerprinting (20+ techs) | ✅ |
 | 10 hunting modules (CSRF, secrets, CORS, exposed files…) | ✅ |
 | Attack-chain correlation with priority scoring | ✅ |
-| HackerOne-ready PoC + markdown reports | ✅ |
+| PoC drafts (HTML) + markdown report drafts | ✅ |
 | Dark HTML + JSON reports | ✅ |
 | Optional AI planner (OpenAI-compatible) | ✅ |
 | Offline demo, zero dependencies | ✅ |

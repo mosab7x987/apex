@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from datetime import datetime,timezone
 from .models import TargetContext
-UA={"User-Agent":"APEX/1.0 authorized-security-audit"}
+UA={"User-Agent":"APEX/1.1 authorized-security-audit"}
 TECH=[("WordPress",r"wp-content|wp-includes"),("Drupal",r"Drupal|drupal"),("Joomla",r"Joomla"),("Laravel",r"laravel_session|XSRF-TOKEN"),
 ("Django",r"csrftoken|__admin_media"),("Rails",r"authenticity_token|_session_id"),("React",r"react|__NEXT_DATA__"),("Next.js",r"__NEXT_DATA__|_next/static"),
 ("Vue",r"vue|__NUXT__"),("Angular",r"ng-version|angular"),("jQuery",r"jquery"),("Bootstrap",r"bootstrap"),
@@ -27,12 +27,24 @@ def parse_html(body):
     try:p.feed(body or "")
     except Exception:pass
     return p.links,p.scripts,p.forms
+def _origin(url):
+    u=urllib.parse.urlparse(url); return (u.scheme.lower(),u.netloc.lower())
+class CookieSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Cookie on cross-origin redirects or https-to-http downgrade."""
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        new=super().redirect_request(req,fp,code,msg,headers,newurl)
+        if new is not None and _origin(req.full_url)!=_origin(newurl):
+            for store in (new.headers,new.unredirected_hdrs):
+                for key in [k for k in store if k.lower()=="cookie"]:
+                    del store[key]
+        return new
 def fetch(url,timeout=10,cookie=None):
     h=dict(UA)
     if cookie:h["Cookie"]=cookie
     req=urllib.request.Request(url,headers=h)
+    opener=urllib.request.build_opener(CookieSafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req,timeout=timeout) as r:
+        with opener.open(req,timeout=timeout) as r:
             body=r.read(2_000_000).decode("utf-8","ignore")
             return r.status,dict(r.headers),body
     except urllib.error.HTTPError as e:
@@ -45,6 +57,22 @@ def tls_info(host,port=443):
                 cert=ss.getpeercert(); exp=datetime.strptime(cert["notAfter"],"%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
                 return {"version":ss.version(),"days_left":(exp-datetime.now(timezone.utc)).days}
     except Exception as e: return {"error":str(e)}
+def looks_like_exposed(path,body):
+    """Simple content signatures so SPA fallbacks are not false positives."""
+    if not body: return False
+    text=body[:8192]; low=text.lower()
+    is_html=low.lstrip().startswith(("<!doctype","<html"))
+    if path=="/.env":
+        return not is_html and any("=" in line and not line.strip().startswith("#") for line in text.splitlines())
+    if path=="/.git/config": return "[core]" in low or "repositoryformatversion" in low
+    if path=="/.git/HEAD": return text.strip().startswith("ref:") or bool(re.fullmatch(r"[0-9a-f]{40}",text.strip()))
+    if path=="/backup.zip": return text.startswith("PK\x03\x04")
+    if path=="/phpinfo.php": return "phpinfo" in low or "php version" in low
+    if path=="/server-status": return "server status" in low or "server version" in low
+    if path=="/dump.sql": return any(k in low for k in ("create table","insert into","-- mysql dump","-- postgresql"))
+    if path=="/.DS_Store": return text.startswith("Bud1")
+    if path.endswith(".bak"): return not is_html and ("<?php" in low or "define(" in low or "=" in text)
+    return not is_html
 EXPOSED_PATHS=["/.env","/.git/config","/.git/HEAD","/backup.zip","/phpinfo.php","/server-status","/dump.sql","/.DS_Store","/config.php.bak"]
 def build_context(url,timeout=10,cookie=None,threads=10):
     status,headers,body=fetch(url,timeout,cookie)
@@ -61,13 +89,16 @@ def build_context(url,timeout=10,cookie=None,threads=10):
         try:
             s,h,b=fetch(u,timeout,cookie); return u,b if s==200 else ""
         except Exception: return u,""
-    js=[s for s in ctx.scripts if urllib.parse.urlparse(s).netloc==urllib.parse.urlparse(url).netloc][:15]
+    js=[s for s in ctx.scripts if _origin(s)==_origin(url)][:15]
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         for u,b in ex.map(get_js,js):
             if b: ctx.js_bodies[u]=b
     def probe(path):
         try:
-            s,h,b=fetch(urllib.parse.urljoin(base,path),timeout,cookie); return path,s
+            s,h,b=fetch(urllib.parse.urljoin(base,path),timeout,cookie)
+            # HTTP 200 alone is not proof: SPA fallbacks answer 200 HTML
+            # for every path. Only count content that matches the file.
+            return path,(s if s==200 and looks_like_exposed(path,b) else 0)
         except Exception: return path,0
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         for path,s in ex.map(probe,EXPOSED_PATHS): ctx.exposed[path]=s
