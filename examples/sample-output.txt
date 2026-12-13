@@ -1,5 +1,5 @@
 APEX  target=https://demo.apex.local/  score=0/100 grade=F
-tech=nginx, React  findings=26  chains=6
+tech=nginx(high), React(medium)  findings=31  chains=6  pages=1 endpoints=3
 == CRITICAL (7) ==
 [CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
            fix: Reflect only trusted origins when credentials are allowed.
@@ -52,11 +52,21 @@ tech=nginx, React  findings=26  chains=6
            fix: robots.txt is public, not access control: ensure these paths require authentication/authorization, and avoid listing truly sensitive paths.
 [LOW     ] sri              Cross-origin resource without SRI — script: https://cdn.example/lib.js
            fix: Add integrity="sha384-..." and crossorigin to cross-origin scripts/styles, or self-host them.
-== INFO (2) ==
+== INFO (7) ==
 [INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/i****(len=19)
+           fix: Remove secrets from client code; rotate exposed credentials.
+[INFO    ] js-secrets       Exposed Internal endpoint in JavaScript — https://demo.apex.local/app.js: /api/v****(len=16)
            fix: Remove secrets from client code; rotate exposed credentials.
 [INFO    ] security-txt     security.txt missing — /.well-known/security.txt not found
            fix: Publish /.well-known/security.txt (RFC 9116) with Contact and Expires fields.
+[INFO    ] endpoints        JS endpoints discovered (admin/internal) — /api/internal/users
+           fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
+[INFO    ] endpoints        JS endpoints discovered (api) — /api/v1/accounts
+           fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
+[INFO    ] endpoints        JS endpoints discovered (graphql) — /graphql
+           fix: Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability.
+[INFO    ] tech             Technology fingerprint (heuristic) — nginx (high), React (medium)
+           fix: Confirm versions manually and keep the stack patched; fingerprints can be spoofed or stale.
 [CHAIN 98] Exposed secret + permissive CORS -> account takeover path
 [CHAIN 97] Environment secrets disclosure via .env
 [CHAIN 95] Exploitable CSRF (no token + no SameSite)

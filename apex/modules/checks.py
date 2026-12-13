@@ -224,3 +224,28 @@ def check_robots(ctx):
     shown=", ".join(sensitive[:10])+(f" (+{len(sensitive)-10} more)" if len(sensitive)>10 else "")
     return [F("robots-sensitive-paths","Sensitive paths disclosed in robots.txt","low","robots",ctx,shown,
               "robots.txt is public, not access control: ensure these paths require authentication/authorization, and avoid listing truly sensitive paths.")]
+def check_endpoints(ctx):
+    """JS-referenced endpoints, grouped by kind. Informational only:
+    APEX does not send requests to discovered endpoints."""
+    eps=getattr(ctx,"endpoints",None) or []
+    if not eps:
+        # Offline/demo contexts may carry JS bodies without extraction.
+        from ..recon import extract_endpoints
+        eps=extract_endpoints(getattr(ctx,"js_bodies",{}) or {},ctx.url)
+    out=[]; by_kind={}
+    for e in eps: by_kind.setdefault(e.get("kind","other"),[]).append(e.get("path",""))
+    for kind in sorted(by_kind):
+        paths=sorted(set(by_kind[kind]))
+        shown=", ".join(paths[:5])+(f" (+{len(paths)-5} more)" if len(paths)>5 else "")
+        out.append(F("endpoints-"+kind.replace("/","-"),f"JS endpoints discovered ({kind})","info",
+                     "endpoints",ctx,shown,
+                     "Review each endpoint for authentication, authorization and input handling; discovery alone is not a vulnerability."))
+    return out
+def check_tech(ctx):
+    details=getattr(ctx,"tech_details",None) or []
+    if not details and getattr(ctx,"tech",None):
+        details=[{"name":t,"confidence":"medium","evidence":"fingerprint"} for t in ctx.tech]
+    if not details: return []
+    shown=", ".join(f"{d['name']} ({d.get('confidence','?')})" for d in details[:12])
+    return [F("tech-fingerprint","Technology fingerprint (heuristic)","info","tech",ctx,shown,
+              "Confirm versions manually and keep the stack patched; fingerprints can be spoofed or stale.")]

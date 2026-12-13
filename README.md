@@ -17,8 +17,11 @@ APEX is an assisted security-audit tool for authorized bug bounty and pentest wo
 | Capability | APEX |
 |---|---|
 | Subdomain recon (crt.sh + hackertarget) | ✅ |
-| Live probing + tech fingerprinting (20+ techs) | ✅ |
-| 13 hunting modules (CSRF, secrets, CORS reflection, exposed files, security.txt/robots, SRI…) | ✅ |
+| Live probing + tech fingerprinting with confidence (30+ techs) | ✅ |
+| Bounded same-origin crawl + sitemap seeding | ✅ |
+| JS endpoint discovery (classified, no probing) | ✅ |
+| SARIF 2.1.0 export + CI gate (`--fail-on`) | ✅ |
+| 15 hunting modules (CSRF, secrets, CORS reflection, exposed files, security.txt/robots, SRI, endpoints, tech…) | ✅ |
 | Attack-chain correlation with priority scoring | ✅ |
 | PoC drafts (HTML) + markdown report drafts | ✅ |
 | Dark HTML + JSON reports | ✅ |
@@ -37,6 +40,7 @@ cd apex
 python3 -m apex demo
 python3 -m apex recon example.com --i-am-authorized --json recon.json
 python3 -m apex scan https://target.example --i-am-authorized --html report.html --json report.json --poc-dir pocs/
+python3 -m apex scan https://target.example --i-am-authorized --crawl-depth 2 --max-pages 50 --sarif report.sarif --fail-on high
 ```
 
 ## Architecture
@@ -64,6 +68,8 @@ flowchart LR
 | sri | cross-origin scripts/styles without (or with malformed) Subresource Integrity |
 | security-txt | missing /.well-known/security.txt, missing Contact/Expires, expired (RFC 9116) |
 | robots | sensitive-looking Disallow paths disclosed in robots.txt |
+| endpoints | JS-referenced endpoints grouped by kind (api/auth/graphql/admin/websocket), informational, never probed |
+| tech | technology fingerprint with per-tech confidence (header = high, content marker = medium/high) |
 
 ## Attack chains
 
@@ -73,7 +79,7 @@ APEX correlates findings into exploitable paths, e.g. *exposed secret + permissi
 
 ```text
 APEX  target=https://demo.apex.local/  score=0/100 grade=F
-tech=nginx, React  findings=26  chains=6
+tech=nginx(high), React(medium)  findings=31  chains=6  pages=1 endpoints=3
 == CRITICAL (7) ==
 [CRITICAL] cors             CORS wildcard with credentials — ACAO:* + credentials:true
            fix: Reflect only trusted origins when credentials are allowed.
@@ -111,18 +117,25 @@ All of these are leads to verify manually, like the existing modules.
 
 ```bash
 export APEX_API_KEY=... APEX_MODEL=gpt-4o-mini
-python3 -m apex scan https://target.example --i-am-authorized
+python3 -m apex scan https://target.example --i-am-authorized --ai
 ```
-Without a key, APEX uses its deterministic planner.
+The AI planner is opt-in only: without `--ai` nothing is sent anywhere, even if a key is set, and `demo` never uses it. Without a key, APEX falls back to its deterministic planner.
 
 ## Ethics
 Built for authorized bug bounty and pentest work. No autonomous exploitation beyond validation checks. Respect program scope and rate limits.
+
+## New in v1.3.0 — and its limits
+- **Bounded same-origin crawl** (`--crawl-depth 0-3`, default 1; `--max-pages 1-100`, default 20): BFS over links with the exact same scheme+host, static assets skipped, external links never followed, and the session cookie still stripped on cross-origin redirects. Forms, links, scripts and resources from crawled pages feed the existing checks. It is plain HTML parsing — no JS-rendered DOM, no form submission, no authenticated profiles yet. Redirects that leave the origin are not detected as a final-URL change (the body is still parsed, but its links are only followed if same-origin).
+- **sitemap.xml seeding**: `/sitemap.xml` (plus one sitemap-index level, max 3 sitemap files) seeds the crawl queue; only same-origin page URLs are kept. Disable with `--no-sitemap`.
+- **JS endpoint discovery**: endpoint paths referenced in same-origin JS are extracted, deduplicated and grouped by kind (api/auth/graphql/admin-internal/websocket) as info findings. APEX sends **no requests** to discovered endpoints; dynamically built URLs may be missed or shown with `{param}` placeholders.
+- **Tech fingerprint with confidence**: 30+ signatures; header/cookie evidence is `high`, content markers are `medium`/`high`. Still a heuristic — banners can be spoofed and markers can be stale.
+- **CI gate + SARIF**: `--fail-on <severity>` exits 1 when a finding is at or above that severity; `--sarif <path>` writes SARIF 2.1.0 with sanitized messages (cookies, tokens and sensitive query values redacted). SARIF locations point at the target URL, since findings are not source-file locations.
 
 ## Roadmap
 - [ ] Authenticated crawling profiles
 - [ ] Parameter discovery + reflected-input checks
 - [ ] Subdomain takeover fingerprints
-- [ ] SARIF output
+- [x] SARIF output
 - [ ] Plugin marketplace format
 
 ## Author

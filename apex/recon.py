@@ -3,15 +3,37 @@ from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from datetime import datetime,timezone
 from .models import TargetContext
-UA={"User-Agent":"APEX/1.2 authorized-security-audit"}
-TECH=[("WordPress",r"wp-content|wp-includes"),("Drupal",r"Drupal|drupal"),("Joomla",r"Joomla"),("Laravel",r"laravel_session|XSRF-TOKEN"),
-("Django",r"csrftoken|__admin_media"),("Rails",r"authenticity_token|_session_id"),("React",r"react|__NEXT_DATA__"),("Next.js",r"__NEXT_DATA__|_next/static"),
-("Vue",r"vue|__NUXT__"),("Angular",r"ng-version|angular"),("jQuery",r"jquery"),("Bootstrap",r"bootstrap"),
-("Cloudflare",r"cloudflare"),("nginx",r"nginx"),("Apache",r"Apache"),("IIS",r"Microsoft-IIS"),("PHP",r"PHP/|\.php"),
-("ASP.NET",r"ASP\.NET|__VIEWSTATE"),("Node/Express",r"Express"),("Shopify",r"Shopify|cdn\.shopify"),("Firebase",r"firebase")]
+UA={"User-Agent":"APEX/1.3 authorized-security-audit"}
+# (name, pattern, body-confidence) — header matches are always "high".
+# Patterns are deliberately specific: bare words like "react" false-positive
+# on ordinary prose, so body markers require framework-shaped evidence.
+TECH=[("WordPress",r"wp-content|wp-includes","high"),("Drupal",r"sites/default/files|drupal\.js|X-Drupal","high"),
+("Joomla",r"/media/jui/|joomla!","medium"),("Laravel",r"laravel_session|XSRF-TOKEN","high"),
+("Django",r"csrftoken|__admin_media","medium"),("Rails",r"authenticity_token|_session_id","medium"),
+("React",r"data-reactroot|react-dom|__REACT","medium"),("Next.js",r"__NEXT_DATA__|_next/static","high"),
+("Nuxt",r"__NUXT__|_nuxt/","high"),("Vue",r"__VUE__|vue(?:\.min)?\.js|data-v-[0-9a-f]{8}","medium"),
+("Angular",r"ng-version|angular(?:\.min)?\.js","high"),("Svelte",r"svelte-[0-9a-z]{6}|__svelte","medium"),
+("Gatsby",r"___gatsby|gatsby-","high"),("Vite",r"/@vite/|vite/client","high"),
+("jQuery",r"jquery(?:-\d|\.min\.js|/)","medium"),("Bootstrap",r"bootstrap(?:\.min)?\.(?:css|js)|data-bs-","medium"),
+("Cloudflare",r"cloudflare","high"),("nginx",r"nginx","high"),("Apache",r"Apache","high"),
+("IIS",r"Microsoft-IIS","high"),("Tomcat",r"Apache-Coyote|Tomcat","high"),("Jetty",r"Jetty","high"),
+("Envoy",r"envoy","high"),("Vercel",r"vercel","high"),("Netlify",r"netlify","high"),
+("CloudFront",r"cloudfront","high"),("Fastly",r"fastly","high"),
+("PHP",r"PHP/|\.php(?:\?|\"|'| )","medium"),("ASP.NET",r"ASP\.NET|__VIEWSTATE","high"),
+("Node/Express",r"X-Powered-By:\s*Express|express-session","high"),
+("Shopify",r"cdn\.shopify|Shopify\.theme","high"),("Firebase",r"firebaseio\.com|firebaseapp\.com","medium")]
+def fingerprint_details(headers,body,cookies=None):
+    """Tech guesses with confidence. Header evidence is strong; body markers
+    vary. This is a heuristic lead, never a certainty."""
+    head=" ".join(f"{k}:{v}" for k,v in (headers or {}).items())
+    if cookies: head+=" "+" ".join(cookies)
+    text=(body or "")[:50000]; out=[]
+    for name,pat,body_conf in TECH:
+        if re.search(pat,head,re.I): out.append({"name":name,"confidence":"high","evidence":"response header/cookie"})
+        elif re.search(pat,text,re.I): out.append({"name":name,"confidence":body_conf,"evidence":"page content marker"})
+    return out
 def fingerprint(headers,body):
-    blob=" ".join(f"{k}:{v}" for k,v in headers.items())+" "+(body or "")[:20000]
-    return [name for name,pat in TECH if re.search(pat,blob,re.I)]
+    return [d["name"] for d in fingerprint_details(headers,body)]
 class Parser(HTMLParser):
     def __init__(self): super().__init__();self.links=[];self.scripts=[];self.forms=[];self.resources=[];self._form=None
     def handle_starttag(self,tag,attrs):
@@ -58,6 +80,112 @@ def fetch(url,timeout=10,cookie=None,extra_headers=None):
             return r.status,dict(r.headers),body
     except urllib.error.HTTPError as e:
         return e.code,dict(e.headers or {}),e.read(500_000).decode("utf-8","ignore") if e.fp else ""
+STATIC_EXT=(".png",".jpg",".jpeg",".gif",".svg",".ico",".css",".js",".map",".woff",".woff2",
+".ttf",".eot",".pdf",".zip",".gz",".tar",".mp4",".mp3",".webp",".avif",".xml",".txt",".json")
+def normalize_url(url,base=None):
+    """Absolute http(s) URL without fragment, or None for non-page schemes."""
+    if base: url=urllib.parse.urljoin(base,url)
+    u=urllib.parse.urlparse(url)
+    if u.scheme.lower() not in ("http","https") or not u.netloc: return None
+    return urllib.parse.urlunparse((u.scheme.lower(),u.netloc.lower(),u.path or "/","",u.query,""))
+def same_origin(a,b): return _origin(a)==_origin(b)
+def _crawlable(url):
+    return not urllib.parse.urlparse(url).path.lower().endswith(STATIC_EXT)
+def parse_sitemap(body):
+    """Return (page_urls, nested_sitemap_urls) from sitemap XML.
+    Namespace-agnostic; falls back to <loc> regex on malformed XML."""
+    import xml.etree.ElementTree as ET
+    pages=[]; nested=[]
+    try:
+        root=ET.fromstring(body or "")
+        is_index=root.tag.rsplit("}",1)[-1].lower()=="sitemapindex"
+        for el in root.iter():
+            if el.tag.rsplit("}",1)[-1].lower()=="loc" and el.text and el.text.strip():
+                (nested if is_index else pages).append(el.text.strip())
+    except Exception:
+        pages=[m.strip() for m in re.findall(r"<loc>\s*([^<\s]+)\s*</loc>",body or "",re.I)]
+    return pages,nested
+def fetch_sitemap_urls(start_url,timeout=10,cookie=None,max_sitemaps=3):
+    """Same-origin page URLs from /sitemap.xml (one index level)."""
+    base=urllib.parse.urljoin(start_url,"/")
+    queue=[urllib.parse.urljoin(base,"/sitemap.xml")]; seen=set(); out=[]
+    while queue and len(seen)<max_sitemaps:
+        sm=queue.pop(0)
+        if sm in seen or not same_origin(sm,start_url): continue
+        seen.add(sm)
+        try: status,headers,body=fetch(sm,timeout,cookie)
+        except Exception: continue
+        if status!=200 or "<" not in body[:200]: continue
+        pages,nested=parse_sitemap(body)
+        for u in pages:
+            n=normalize_url(u,base)
+            if n and same_origin(n,start_url) and _crawlable(n) and n not in out: out.append(n)
+        for u in nested:
+            n=normalize_url(u,base)
+            if n and same_origin(n,start_url) and n not in seen: queue.append(n)
+    return out
+def crawl(start_url,timeout=10,cookie=None,max_pages=20,max_depth=1,seed_urls=None,fetch_fn=None):
+    """Bounded same-origin BFS crawl. External links are never followed;
+    the cookie travels only through fetch(), whose redirect handler strips
+    it on cross-origin redirects. Returns page records with parsed HTML."""
+    fetch_fn=fetch_fn or fetch
+    max_pages=max(1,min(int(max_pages),100)); max_depth=max(0,min(int(max_depth),3))
+    start=normalize_url(start_url)
+    if not start: return []
+    queue=[(start,0)]; queued={start}
+    for u in seed_urls or []:
+        n=normalize_url(u,start)
+        if n and same_origin(n,start) and _crawlable(n) and n not in queued:
+            queue.append((n,0)); queued.add(n)
+    pages=[]
+    while queue and len(pages)<max_pages:
+        url,depth=queue.pop(0)
+        try: status,headers,body=fetch_fn(url,timeout,cookie)
+        except Exception: continue
+        links,scripts,forms=parse_html(body)
+        page={"url":url,"status":status,"depth":depth,"headers":headers,"body":body,
+              "links":[urllib.parse.urljoin(url,l) for l in links],
+              "scripts":[urllib.parse.urljoin(url,s) for s in scripts],
+              "forms":forms,"resources":[{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]}
+        pages.append(page)
+        if depth>=max_depth: continue
+        for link in page["links"]:
+            n=normalize_url(link,url)
+            if n and same_origin(n,start) and _crawlable(n) and n not in queued:
+                queued.add(n); queue.append((n,depth+1))
+    return pages
+ENDPOINT_RE=re.compile(r"""["'`](/(?:api|v\d+|graphql|auth|oauth|admin|internal|private|account|users?|rest|ws|socket)[\w\-./~%:]*)["'`]""")
+FETCH_RE=re.compile(r"""(?:fetch|axios(?:\.\w+)?|\$\.(?:get|post|ajax)|XMLHttpRequest|new\s+WebSocket)\s*\(\s*["'`]([^"'`\s]+)["'`]""")
+def classify_endpoint(path):
+    low=path.lower()
+    if "graphql" in low: return "graphql"
+    if any(k in low for k in ("/admin","/internal","/private")): return "admin/internal"
+    if any(k in low for k in ("/auth","/oauth","/login","/token")): return "auth"
+    if low.startswith(("/ws","/socket")) or "websocket" in low: return "websocket"
+    if low.startswith(("/api","/rest")) or re.match(r"/v\d+/",low): return "api"
+    return "other"
+def extract_endpoints(js_bodies,base_url=""):
+    """Endpoint paths referenced in JS, classified. Pure parsing: no
+    requests are sent to the discovered endpoints."""
+    found={}
+    for src,body in (js_bodies or {}).items():
+        candidates=[m.group(1) for m in ENDPOINT_RE.finditer(body or "")]
+        candidates+=[m.group(1) for m in FETCH_RE.finditer(body or "")]
+        for raw in candidates:
+            raw=raw.strip()
+            if raw.startswith(("http://","https://")):
+                if base_url and not same_origin(raw,base_url): continue
+                path=urllib.parse.urlparse(raw).path
+            elif raw.startswith("/"):
+                path=urllib.parse.urlparse(raw).path
+            else:
+                continue
+            path=re.sub(r"\$\{[^}]*\}","{param}",path)
+            if len(path)<2 or path.endswith((".js",".css",".png",".svg",".ico")): continue
+            if path not in found:
+                found[path]={"path":path,"kind":classify_endpoint(path),"source":src}
+            if len(found)>=100: break
+    return sorted(found.values(),key=lambda e:(e["kind"],e["path"]))
 def tls_info(host,port=443):
     try:
         ctx=ssl.create_default_context()
@@ -83,16 +211,52 @@ def looks_like_exposed(path,body):
     if path.endswith(".bak"): return not is_html and ("<?php" in low or "define(" in low or "=" in text)
     return not is_html
 EXPOSED_PATHS=["/.env","/.git/config","/.git/HEAD","/backup.zip","/phpinfo.php","/server-status","/dump.sql","/.DS_Store","/config.php.bak"]
-def build_context(url,timeout=10,cookie=None,threads=10):
+def build_context(url,timeout=10,cookie=None,threads=10,crawl_depth=0,max_pages=20,use_sitemap=True):
     status,headers,body=fetch(url,timeout,cookie)
     links,scripts,forms=parse_html(body)
     base=urllib.parse.urljoin(url,"/")
     ctx=TargetContext(url=url,status=status,headers=headers,body=body,forms=forms,
-        links=[urllib.parse.urljoin(base,l) for l in links],
-        scripts=[urllib.parse.urljoin(base,s) for s in scripts])
+        links=[urllib.parse.urljoin(url,l) for l in links],
+        scripts=[urllib.parse.urljoin(url,s) for s in scripts])
     sc=headers.get("Set-Cookie") or headers.get("set-cookie")
     if sc: ctx.cookies=[sc]
-    ctx.tech=fingerprint(headers,body)
+    ctx.tech_details=fingerprint_details(headers,body,ctx.cookies)
+    ctx.tech=[d["name"] for d in ctx.tech_details]
+    ctx.pages=[{"url":url,"status":status,"depth":0}]
+    ctx.crawl={"depth":max(0,min(int(crawl_depth),3)),"max_pages":max(1,min(int(max_pages),100)),
+               "visited":1,"sitemap_urls":0}
+    if crawl_depth and int(crawl_depth)>0:
+        seeds=fetch_sitemap_urls(url,timeout,cookie) if use_sitemap else []
+        ctx.crawl["sitemap_urls"]=len(seeds)
+        # Reuse the already-fetched start page instead of fetching it twice.
+        first={"url":normalize_url(url) or url,"status":status,"depth":0,"headers":headers,"body":body,
+               "links":ctx.links,"scripts":ctx.scripts,"forms":forms,
+               "resources":[{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]}
+        def fetch_once(u,t,c):
+            if normalize_url(u)==normalize_url(url): return status,headers,body
+            return fetch(u,t,c)
+        pages=crawl(url,timeout,cookie,max_pages=max_pages,max_depth=crawl_depth,
+                    seed_urls=seeds,fetch_fn=fetch_once)
+        ctx.pages=[{"url":p["url"],"status":p["status"],"depth":p["depth"]} for p in pages]
+        ctx.crawl["visited"]=len(pages)
+        seen_forms={(f.get("action",""),f.get("method","get"),tuple(f.get("fields",[]))) for f in ctx.forms}
+        seen_links=set(ctx.links); seen_scripts=set(ctx.scripts); seen_res=set()
+        merged_resources=[]
+        for p in pages:
+            for f in p["forms"]:
+                key=(f.get("action",""),f.get("method","get"),tuple(f.get("fields",[])))
+                if key not in seen_forms: seen_forms.add(key); ctx.forms.append(f)
+            for l in p["links"]:
+                if l not in seen_links: seen_links.add(l); ctx.links.append(l)
+            for s in p["scripts"]:
+                if s not in seen_scripts: seen_scripts.add(s); ctx.scripts.append(s)
+            for r in p["resources"]:
+                key=(r.get("tag"),r.get("url"))
+                if key not in seen_res: seen_res.add(key); merged_resources.append(r)
+            sc2=(p["headers"].get("Set-Cookie") or p["headers"].get("set-cookie"))
+            if sc2 and sc2.split("=")[0] not in {c.split("=")[0] for c in ctx.cookies}:
+                ctx.cookies.append(sc2)
+        ctx._crawled_resources=merged_resources
     # JS bodies same-origin, bounded
     def get_js(u):
         try:
@@ -111,7 +275,9 @@ def build_context(url,timeout=10,cookie=None,threads=10):
         except Exception: return path,0
     with ThreadPoolExecutor(max_workers=max(1,threads)) as ex:
         for path,s in ex.map(probe,EXPOSED_PATHS): ctx.exposed[path]=s
-    ctx.resources=[{**r,"url":urllib.parse.urljoin(base,r["url"])} for r in parse_resources(body)]
+    ctx.resources=getattr(ctx,"_crawled_resources",None) or \
+        [{**r,"url":urllib.parse.urljoin(url,r["url"])} for r in parse_resources(body)]
+    ctx.endpoints=extract_endpoints(ctx.js_bodies,url)
     def get_text(path):
         try: return fetch(urllib.parse.urljoin(base,path),timeout,cookie)
         except Exception: return 0,{},""

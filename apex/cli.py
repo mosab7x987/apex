@@ -2,7 +2,7 @@ import argparse,json,sys
 from .demo import demo_context
 from .modules import run_checks
 from .chain import correlate
-from .report import summary,terminal,to_json,to_html
+from .report import summary,terminal,to_json,to_html,to_sarif,gate_failed,SEV_ORDER
 from .poc import hackerone_report,csrf_poc,chain_report
 from .agent import plan,ai_plan
 def emit(data,args):
@@ -11,6 +11,7 @@ def emit(data,args):
     for s in plan_from(data,use_ai=getattr(args,"ai",False)): print(" -",s)
     if getattr(args,"json",None): open(args.json,"w").write(to_json(data)); print("JSON:",args.json)
     if getattr(args,"html",None): open(args.html,"w").write(to_html(data)); print("HTML:",args.html)
+    if getattr(args,"sarif",None): open(args.sarif,"w").write(to_sarif(data)); print("SARIF:",args.sarif)
     if getattr(args,"poc_dir",None):
         import os,re;os.makedirs(args.poc_dir,exist_ok=True)
         for i,f in enumerate(data["findings"]):
@@ -54,16 +55,26 @@ def main(argv=None):
         s.add_argument("--threads",type=int,default=10);s.add_argument("--timeout",type=int,default=10)
         s.add_argument("--cookie");s.add_argument("--poc-dir")
         s.add_argument("--ai",action="store_true",help="opt in to the AI planner (sends findings to the configured external API)")
+        s.add_argument("--fail-on",choices=SEV_ORDER,help="exit 1 when a finding is at or above this severity (CI gate)")
+        s.add_argument("--sarif",help="write a SARIF 2.1.0 report to this path")
+        s.add_argument("--crawl-depth",type=int,default=1,help="same-origin crawl depth 0-3 (scan only, default 1)")
+        s.add_argument("--max-pages",type=int,default=20,help="max crawled pages 1-100 (scan only, default 20)")
+        s.add_argument("--no-sitemap",action="store_true",help="do not seed the crawl from sitemap.xml")
     args=p.parse_args(argv)
     if args.cmd=="demo":
         ctx=demo_context(); findings=run_checks(ctx)
         # attach CSRF PoC evidence
-        data=summary(ctx.url,findings,correlate(findings),ctx.tech); args.ai=False; emit(data,args); return 0
+        data=summary(ctx.url,findings,correlate(findings),ctx.tech,ctx.tech_details,ctx.pages,ctx.endpoints,ctx.crawl)
+        args.ai=False; emit(data,args); return 1 if gate_failed(data,args.fail_on) else 0
     if args.cmd=="scan":
         if not require_auth(args): return 2
         from .recon import build_context
-        ctx=build_context(args.target,args.timeout,args.cookie,args.threads)
-        findings=run_checks(ctx); data=summary(ctx.url,findings,correlate(findings),ctx.tech); emit(data,args); return 0
+        ctx=build_context(args.target,args.timeout,args.cookie,args.threads,
+                          crawl_depth=args.crawl_depth,max_pages=args.max_pages,
+                          use_sitemap=not args.no_sitemap)
+        findings=run_checks(ctx)
+        data=summary(ctx.url,findings,correlate(findings),ctx.tech,ctx.tech_details,ctx.pages,ctx.endpoints,ctx.crawl)
+        emit(data,args); return 1 if gate_failed(data,args.fail_on) else 0
     if args.cmd=="recon":
         if not require_auth(args): return 2
         from .recon import recon
@@ -77,5 +88,5 @@ def main(argv=None):
             with open(args.target) as fh: data=json.load(fh)
         except (OSError,ValueError) as e:
             print(f"Error: could not read report {args.target}: {e}",file=sys.stderr); return 1
-        emit(data,args); return 0
+        emit(data,args); return 1 if gate_failed(data,args.fail_on) else 0
     return 0
